@@ -24,10 +24,11 @@ import {
   TrendingDown,
 } from 'lucide-react'
 import {
-  HistoricalStockStats,
-  UserPositionStats,
-  EstimatedNextPayout,
-  DividendSafety,
+  dividendPaymentsPerYear,
+  type HistoricalStockStats,
+  type UserPositionStats,
+  type EstimatedNextPayout,
+  type DividendSafety,
 } from '@/lib/market-data/historical-stats'
 
 interface StockHistoricalStatsTabProps {
@@ -104,14 +105,7 @@ export function StockHistoricalStatsTab({
     dividends.frequencyLabel.match(/\((.*?)\)/)?.[1] ||
     ''
 
-  const periodDiv =
-    dividends.frequency === 'Monthly'
-      ? 12
-      : dividends.frequency === 'Quarterly'
-      ? 4
-      : dividends.frequency === 'Semi-Annual'
-      ? 2
-      : 1
+  const periodDiv = dividendPaymentsPerYear[dividends.frequency] ?? 1
 
   // Resolve user position stats (either from server payload or calculated client-side from props)
   const resolvedUserPosition: UserPositionStats | null = (() => {

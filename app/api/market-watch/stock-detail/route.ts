@@ -16,6 +16,7 @@ import {
   persistDiscoveredYahooSplits,
 } from '@/lib/market-data/split-sync'
 import { getEarningsIntelligence } from '@/lib/earnings/earnings-analyzer'
+import { buildAssetCashSnapshot } from '@/lib/analytics/asset-cash-snapshot'
 
 export interface ChartPoint {
   time: string
@@ -633,21 +634,19 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Missing symbol' }, { status: 400 })
   }
 
+  const ledgerMarket = market === 'TH' || market === 'US' || market === 'CRYPTO' ? market : null
+
   try {
     // 1. Fetch Chart, Fundamentals, User Position, and Earnings Intelligence in parallel
     // Fundamentals & Chart are both cached in-memory with long TTLs to prevent API blocking
     const [chartData, fundamentals, userTxns, earningsIntel] = await Promise.all([
       fetchChartData(rawSymbol, market, range, forceRefresh),
       fetchFundamentalsData(rawSymbol, market),
-      prisma.transaction.findMany({
-        where: {
-          userId: session.user.id,
-          asset: {
-            ticker: rawSymbol,
-          },
-        },
+      ledgerMarket ? prisma.transaction.findMany({
+        where: { userId: session.user.id, asset: { ticker: rawSymbol, market: ledgerMarket } },
         orderBy: { txnDate: 'asc' },
-      }),
+        include: { asset: { select: { currency: true, market: true } } },
+      }) : Promise.resolve([]),
       getEarningsIntelligence(rawSymbol, (market === 'TH' ? 'TH' : 'US')).catch(() => null),
     ])
 
@@ -757,6 +756,12 @@ export async function GET(req: NextRequest) {
       debtToEquity: fundamentals.debtToEquity,
       analystTarget,
       userPosition,
+      cashSnapshot: buildAssetCashSnapshot(
+        userTxns,
+        market,
+        chartData.currency,
+        currentPrice > 0 ? userPosition?.unrealizedGain ?? null : null,
+      ),
       upcomingEarnings: earningsIntel?.upcoming ?? null,
       chartPoints: chartData.chartPoints,
       technicalLevels: chartData.technicalLevels,

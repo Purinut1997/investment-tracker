@@ -15,7 +15,6 @@ import {
   ShieldAlert,
   ArrowUpRight,
   ArrowDownRight,
-  ArrowRight,
   Briefcase,
   Layers,
   BarChart3,
@@ -25,8 +24,6 @@ import {
   Compass,
   Target,
   ShieldCheck,
-  Clock,
-  RefreshCw,
   Building2,
   Newspaper,
   AlertTriangle,
@@ -44,6 +41,7 @@ import {
   YAxis,
   Tooltip,
 } from 'recharts'
+import { dividendPaymentsPerYear } from '@/lib/market-data/historical-stats'
 import { StockLogo } from '@/components/StockLogo'
 import { CandlestickChart } from '@/components/market-watch/CandlestickChart'
 import { FullscreenChartModal } from '@/components/market-watch/FullscreenChartModal'
@@ -51,6 +49,7 @@ import { VolumeChartPanel } from '@/components/market-watch/VolumeChartPanel'
 import { StockHistoricalStatsTab } from '@/components/market-watch/StockHistoricalStatsTab'
 import { StockFourPillarsTab } from '@/components/market-watch/StockFourPillarsTab'
 import { StockDailyAdvisorTab } from '@/components/market-watch/StockDailyAdvisorTab'
+import { AssetTakeaways } from '@/components/market-watch/AssetTakeaways'
 
 export interface StructuredAiData {
   summary?: string
@@ -631,7 +630,7 @@ export function StockDetailModal({
   }, [isOpen, symbol])
 
   // Fetch persistent latest AI Insight for this symbol from database
-  const insightKey = isOpen && symbol
+  const insightKey = isOpen && symbol && activeTab === 'four_pillars'
     ? `/api/market-watch/ai-insight?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`
     : null
   const { data: cachedAiData } = useSWR(
@@ -641,8 +640,6 @@ export function StockDetailModal({
 
   const activeInsight = cachedAiData?.insight
   const activeStructured = cachedAiData?.structuredInsight
-  const activeModelUsed = cachedAiData?.modelUsed
-  const activeUpdatedAt = cachedAiData?.updatedAt
 
   // ESC key to close
   useEffect(() => {
@@ -850,6 +847,8 @@ export function StockDetailModal({
 
   if (!isOpen || !symbol || !mounted) return null
 
+  const payoutFrequency = data?.historicalStats?.dividends?.frequency as keyof typeof dividendPaymentsPerYear | undefined
+  const payoutsPerYear = payoutFrequency ? dividendPaymentsPerYear[payoutFrequency] : undefined
   const currencySymbol = data?.currency === 'THB' ? '฿' : '$'
   const todayPct = data?.todayChangePercent ?? data?.changePercent ?? 0
   const isPositive = todayPct >= 0
@@ -1006,14 +1005,8 @@ export function StockDetailModal({
               <Calendar className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="truncate">สถิติ &amp; ปันผล</span>
               {data?.historicalStats?.dividends?.hasDividends && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold shrink-0">
-                  {data.historicalStats.dividends.frequency === 'Quarterly'
-                    ? '4x'
-                    : data.historicalStats.dividends.frequency === 'Semi-Annual'
-                    ? '2x'
-                    : data.historicalStats.dividends.frequency === 'Monthly'
-                    ? '12x'
-                    : 'DIV'}
+                <span title={data.historicalStats.dividends.frequencyLabel} className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold shrink-0">
+                  {payoutsPerYear ? `~${payoutsPerYear}x` : 'DIV'}
                 </span>
               )}
             </button>
@@ -1050,28 +1043,31 @@ export function StockDetailModal({
               ไม่สามารถดึงข้อมูลรายละเอียดของ {symbol} ได้ในขณะนี้
             </div>
           ) : activeTab === 'four_pillars' ? (
-            <StockFourPillarsTab
-              symbol={symbol}
-              name={data?.name || initialName || symbol}
-              currencySymbol={currencySymbol}
-              currentPrice={data?.currentPrice ?? 0}
-              market={market}
-              pe={data?.pe}
-              forwardPe={data?.forwardPe}
-              pb={data?.pb}
-              dividendYield={data?.dividendYield}
-              payoutRatio={data?.payoutRatio}
-              revenue={data?.revenue}
-              revenueGrowth={data?.revenueGrowth}
-              eps={data?.eps}
-              freeCashflow={data?.freeCashflow}
-              marketCap={data?.marketCap}
-              roe={data?.roe}
-              debtToEquity={data?.debtToEquity}
-              structuredAi={activeStructured}
-              isAiLoading={isAiLoading}
-              onGenerateAi={handleGenerateAiInsight}
-            />
+            <>
+              {aiError && <p role="alert" className="text-sm text-rose-300">{aiError}</p>}
+              <StockFourPillarsTab
+                symbol={symbol}
+                name={data?.name || initialName || symbol}
+                currencySymbol={currencySymbol}
+                currentPrice={data?.currentPrice ?? 0}
+                market={market}
+                pe={data?.pe}
+                forwardPe={data?.forwardPe}
+                pb={data?.pb}
+                dividendYield={data?.dividendYield}
+                payoutRatio={data?.payoutRatio}
+                revenue={data?.revenue}
+                revenueGrowth={data?.revenueGrowth}
+                eps={data?.eps}
+                freeCashflow={data?.freeCashflow}
+                marketCap={data?.marketCap}
+                roe={data?.roe}
+                debtToEquity={data?.debtToEquity}
+                structuredAi={activeStructured}
+                isAiLoading={isAiLoading}
+                onGenerateAi={handleGenerateAiInsight}
+              />
+            </>
           ) : activeTab === 'stats' ? (
             <StockHistoricalStatsTab
               symbol={symbol}
@@ -1090,6 +1086,19 @@ export function StockDetailModal({
             />
           ) : (
             <>
+              {data && (
+                <AssetTakeaways
+                  key={market + ':' + symbol}
+                  symbol={symbol}
+                  market={market}
+                  currency={data.currency}
+                  hasPosition={Boolean(data.userPosition)}
+                  cash={data.cashSnapshot}
+                  dividends={data.historicalStats?.dividends}
+                  onOpenStats={() => setActiveTab('stats')}
+                />
+              )}
+
               {/* 1. CHART & TIMEFRAME & TECHNICAL CONTROLS */}
               <div className="p-4 sm:p-5 rounded-2xl bg-[#141822] border border-white/[0.08] shadow-inner space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -1730,137 +1739,6 @@ export function StockDetailModal({
                   </div>
                 </div>
               )}
-
-              {/* 5. AI EXECUTIVE SUMMARY CARD (เข้าถึงง่าย กระชับ ทันที) */}
-              <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-[#12151C] to-[#191D28] border border-amber-500/25 shadow-xl space-y-3.5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shadow-inner">
-                      <Sparkles className="w-3.5 h-3.5" />
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-bold text-white tracking-wide flex items-center gap-2">
-                        <span>สรุปภาพรวมด่วนด้วย AI (Executive Takeaways)</span>
-                        {activeModelUsed && (
-                          <span className="text-[9px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20 font-normal">
-                            {activeModelUsed}
-                          </span>
-                        )}
-                      </h4>
-                      <p className="text-[11px] text-slate-400">
-                        สังเคราะห์ใจความสำคัญ 1 นาที พร้อมปัจจัยขับเคลื่อนตลาด
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2.5 self-start sm:self-auto">
-                    {activeUpdatedAt && (
-                      <span className="text-[10px] text-slate-400 hidden sm:flex items-center gap-1 bg-white/[0.03] px-2.5 py-1 rounded-lg border border-white/[0.06] font-mono">
-                        <Clock className="w-3 h-3 text-slate-500" />
-                        {new Date(activeUpdatedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} น.
-                      </span>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleGenerateAiInsight}
-                      disabled={isAiLoading}
-                      className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-lg shadow-amber-500/20 active:scale-95 shrink-0"
-                    >
-                      {isAiLoading ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>กำลังประมวลผล...</span>
-                        </>
-                      ) : activeInsight ? (
-                        <>
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>วิเคราะห์ใหม่</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>วิเคราะห์ด้วย AI</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {/* AI Loading State */}
-                {isAiLoading && (
-                  <div className="py-6 px-4 rounded-xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center text-center space-y-2">
-                    <Loader2 className="w-6 h-6 animate-spin text-amber-400" />
-                    <p className="text-xs text-slate-300 font-medium">
-                      Gemini กำลังสังเคราะห์ข้อมูลปัจจัยพื้นฐานและเทคนิคอลของ {symbol}...
-                    </p>
-                    <span className="text-[10px] text-slate-500">ใช้เวลาประมาณ 2-3 วินาที</span>
-                  </div>
-                )}
-
-                {/* AI Error */}
-                {aiError && (
-                  <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 flex items-center justify-between">
-                    <span>{aiError}</span>
-                    <button
-                      onClick={handleGenerateAiInsight}
-                      className="text-amber-400 hover:underline font-semibold ml-2"
-                    >
-                      ลองใหม่
-                    </button>
-                  </div>
-                )}
-
-                {/* AI Result Content */}
-                {activeStructured?.summary ? (
-                  <div className="space-y-3 pt-1">
-                    <div className="p-3.5 rounded-xl bg-amber-500/[0.06] border border-amber-500/20 text-xs sm:text-sm text-slate-200 leading-relaxed">
-                      {activeStructured.summary}
-                    </div>
-
-                    {activeStructured.latestNewsCatalyst && (
-                      <div className="text-xs text-slate-300 flex items-start gap-2 bg-[#0F1218] p-3 rounded-xl border border-white/[0.06]">
-                        <span className="text-amber-400 shrink-0 font-bold">⚡ ปัจจัยเร่ง:</span>
-                        <span>{activeStructured.latestNewsCatalyst}</span>
-                      </div>
-                    )}
-
-                    {/* Button to drill down to 4 Pillars tab */}
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('four_pillars')}
-                      className="w-full py-2.5 px-4 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 hover:text-white text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer group"
-                    >
-                      <Target className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>เปิดดูบทวิเคราะห์ 4 ด้านฉบับเต็ม (Business, Valuation, Health, Scenarios)</span>
-                      <ArrowRight className="w-3.5 h-3.5 text-indigo-400 group-hover:translate-x-1 transition-transform" />
-                    </button>
-                  </div>
-                ) : activeInsight ? (
-                  <div className="space-y-3">
-                    <div className="p-3.5 rounded-xl bg-[#0F1218] border border-white/[0.06] text-xs text-slate-200 max-h-48 overflow-y-auto">
-                      <AiInsightContent content={activeInsight} />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('four_pillars')}
-                      className="w-full py-2 px-3 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer"
-                    >
-                      <span>ดูรายละเอียดในแท็บ 4 เสาหลัก</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : !isAiLoading && !aiError ? (
-                  <div className="p-4 rounded-xl bg-white/[0.02] border border-white/[0.06] flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span className="text-xs text-slate-300">
-                        กดปุ่มวิเคราะห์เพื่อรับบทสรุปยุทธศาสตร์และ Scenarios จาก AI ในไม่กี่วินาที
-                      </span>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
             </>
           )}
         </div>
