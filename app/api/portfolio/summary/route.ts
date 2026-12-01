@@ -21,6 +21,9 @@ import {
   mergeTxnsAndSplits,
 } from '@/lib/analytics/stock-splits'
 import { getExchangeRate, valueCashAccounts } from '@/lib/market-data/frankfurter'
+import { parseUserInvestmentMemory } from '@/lib/ai/outcome-evaluator'
+import { getPositionLimit } from '@/lib/ai/portfolio-position-limit'
+import { isRiskBriefingAlert, matchesRiskBriefingAlert, riskBriefingContextTag } from '@/lib/ai/risk-briefing-context'
 
 export async function GET(req: NextRequest) {
   const session = await auth()
@@ -386,6 +389,16 @@ export async function GET(req: NextRequest) {
           }
         : null
 
+      const valuationIssues = [...new Set([...(holdingsResult.valuationIssues ?? []), ...cashIssues])]
+      let currentAlert = unackAlert
+      if (unackAlert && isRiskBriefingAlert(unackAlert.deviationDetail)) {
+        const memory = parseUserInvestmentMemory(userSettings?.defaultRiskProfile)
+        const limit = await getPositionLimit(userId, memory.maxSinglePositionPercent)
+        const contextTag = await riskBriefingContextTag({ baseCurrency, holdings: holdingsResult.holdings, totalCash,
+          valuationIssues, memory, limit, preset: defaultPreset })
+        if (!matchesRiskBriefingAlert(unackAlert.deviationDetail, contextTag)) currentAlert = null
+      }
+
       const summaryPayload = {
         baseCurrency,
         usdThbRate,
@@ -393,7 +406,7 @@ export async function GET(req: NextRequest) {
         totalCost: holdingsResult.totalCostBase,
         netWorth: reconciledNetWorth,
         totalCash,
-        valuationIssues: [...new Set([...(holdingsResult.valuationIssues ?? []), ...cashIssues])],
+        valuationIssues,
         valuationRates: { ...holdingsResult.fxRates, ...cashRates },
         todayPnL: todayPnLBase,
         todayPnLPercent,
@@ -415,7 +428,7 @@ export async function GET(req: NextRequest) {
         presets,
         activePreset: defaultPreset,
         latestDigest,
-        unackAlert,
+        unackAlert: currentAlert,
         timestamp: Date.now(),
       }
 

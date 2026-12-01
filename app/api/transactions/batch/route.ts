@@ -1,5 +1,6 @@
+import { checkDividendDuplicate, dividendInput, dividendReceipt } from '@/lib/analytics/dividend-receipts'
 import { LedgerRequestError, withLedgerRequest } from '@/lib/analytics/ledger-request'
-import { applyLedgerCash, reconcileLedgerCash } from '@/lib/analytics/transaction-ledger'
+import { applyLedgerCash, dateOnlyCashSlip, timedCashSlip, isCoveredByConfirmedCash, latestConfirmedCash, reconcileLedgerCash } from '@/lib/analytics/transaction-ledger'
 import { getTransactionCashDelta, getTransactionNetAmount } from '@/lib/analytics/cash-ledger'
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/auth'
@@ -20,13 +21,16 @@ const BatchTransactionItemSchema = z.object({
   assetType: z.enum(['stock', 'fund', 'crypto', 'bond', 'gold']).default('stock'),
   txnDate: z.iso.datetime({ offset: true }),
   txnType: z.enum(['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW', 'FEE']),
-  quantity: z.number().positive(),
-  pricePerUnit: z.number().positive(),
+  quantity: z.number().positive().optional(),
+  pricePerUnit: z.number().nonnegative().optional(),
+  ...dividendInput,
   fee: z.number().nonnegative().default(0),
   taxWithheld: z.number().nonnegative().default(0),
-  totalAmount: z.number().nonnegative(),
+  totalAmount: z.number().nonnegative().optional(),
   note: z.string().optional(),
 }).refine((item) => {
+  if (item.txnType === 'DIVIDEND') return true
+  if (!item.quantity || !item.pricePerUnit || item.totalAmount === undefined) return false
   if (item.txnType === 'DEPOSIT' || item.txnType === 'WITHDRAW' || item.txnType === 'FEE') return item.totalAmount > 0
   const expected = getTransactionNetAmount(item.txnType, item.quantity, item.pricePerUnit, item.fee, item.taxWithheld)
   return Math.abs(expected - item.totalAmount) <= 0.02
@@ -47,6 +51,10 @@ const BatchPayloadSchema = z.object({
   transactions: z.array(BatchTransactionItemSchema).max(250).default([]),
   cashBalances: z.array(BatchCashBalanceItemSchema).max(80).default([]),
   updateCashBalances: z.boolean().default(true),
+})
+
+const bangkokDate = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 
 export async function POST(req: NextRequest) {
@@ -117,6 +125,9 @@ export async function POST(req: NextRequest) {
       const createdTransactions: any[] = []
       const updatedCashAccounts: any[] = []
 
+      const replacingCashAccounts = new Set(cashBalances.map(balance => balance.accountId))
+      const confirmedCash = new Map<string, Awaited<ReturnType<typeof latestConfirmedCash>>>()
+
       // 1. Process and save Transactions
       for (const item of transactions) {
         const resolvedAccountId = item.accountId
@@ -129,11 +140,26 @@ export async function POST(req: NextRequest) {
           item.currency
         )
 
-        const computedTotal = ['BUY', 'SELL', 'DIVIDEND'].includes(item.txnType)
-          ? getTransactionNetAmount(item.txnType, item.quantity, item.pricePerUnit, item.fee, item.taxWithheld)
-          : item.totalAmount
+        const dividend = item.txnType === 'DIVIDEND'
+          ? dividendReceipt({ ...item, dividendNetAmount: item.dividendNetAmount ??
+            (!item.quantity || !item.pricePerUnit ? item.totalAmount : undefined) }) : null
+        if (dividend && item.totalAmount !== undefined && Math.abs(dividend.totalAmount - item.totalAmount) > 0.02) {
+          throw new LedgerRequestError('ยอดปันผลสุทธิไม่ตรงกับข้อมูลรายการ', 400)
+        }
         const txnDate = new Date(item.txnDate)
-        const sync = updateCashBalances && !cashBalances.some(balance => balance.accountId === resolvedAccountId)
+        if (dividend) await checkDividendDuplicate(db, {
+          accountId: resolvedAccountId, asset: { id: resolvedAssetId, ticker: item.ticker.trim().toUpperCase(), market: item.market },
+          txnDate, receipt: dividend, allowPotentialDuplicate: item.allowPotentialDuplicate,
+        })
+        const computedTotal = dividend?.totalAmount ?? (['BUY', 'SELL'].includes(item.txnType)
+          ? getTransactionNetAmount(item.txnType, item.quantity!, item.pricePerUnit!, item.fee, item.taxWithheld)
+          : item.totalAmount!)
+        const replacingCash = replacingCashAccounts.has(resolvedAccountId)
+        if (updateCashBalances && !replacingCash && !confirmedCash.has(resolvedAccountId)) {
+          confirmedCash.set(resolvedAccountId, await latestConfirmedCash(db, resolvedAccountId))
+        }
+        const coveredByCashSnapshot = replacingCash || isCoveredByConfirmedCash(confirmedCash.get(resolvedAccountId) ?? null, txnDate)
+        const sync = updateCashBalances && !coveredByCashSnapshot
         const delta = sync ? getTransactionCashDelta(item.txnType, computedTotal) : 0
 
         const createdTxn = await db.transaction.create({
@@ -143,11 +169,12 @@ export async function POST(req: NextRequest) {
             assetId: resolvedAssetId,
             txnDate,
             txnType: item.txnType,
-            quantity: item.quantity,
-            pricePerUnit: item.pricePerUnit,
+            quantity: item.quantity ?? 0,
+            pricePerUnit: item.pricePerUnit ?? 0,
             fee: item.fee,
             taxWithheld: item.taxWithheld,
             totalAmount: computedTotal,
+            ...(dividend ?? {}),
             cashDeltaApplied: delta,
             cashSyncEnabled: sync,
             note: item.note || undefined,
@@ -159,7 +186,7 @@ export async function POST(req: NextRequest) {
           },
         })
 
-        createdTransactions.push(createdTxn)
+        createdTransactions.push({ ...createdTxn, coveredByCashSnapshot })
 
         await applyLedgerCash(db, resolvedAccountId, delta)
       }
@@ -167,21 +194,37 @@ export async function POST(req: NextRequest) {
       // 2. Process and save explicit Cash Balances (from cash screenshots)
       for (const cash of cashBalances) {
         const resolvedAccountId = cash.accountId
-
-        const balanceDay = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
-        }).format(new Date(cash.balanceDate))
-        const dayStart = new Date(`${balanceDay}T00:00:00Z`)
+        const hasTime = cash.balanceDate.includes('T')
+        const balanceDay = hasTime ? bangkokDate.format(new Date(cash.balanceDate)) : cash.balanceDate
+        const dayStart = new Date(`${balanceDay}T00:00:00+07:00`)
+        // Existing date-only records use a UTC midnight key. Their actual time is unknown.
+        const dayKey = new Date(`${balanceDay}T00:00:00Z`)
+        const recordedAt = hasTime ? new Date(cash.balanceDate) : dayKey
+        const note = hasTime ? timedCashSlip : dateOnlyCashSlip
         const newerSnapshot = await db.cashBalance.findFirst({
-          where: { accountId: resolvedAccountId, balanceDate: { gt: dayStart } }, select: { id: true },
-        })
-        if (newerSnapshot) throw new StaleCashSnapshot('บัญชีนี้มียอดเงินสดที่ใหม่กว่า กรุณาใช้ข้อมูลล่าสุด')
-        const nextBangkokDay = new Date(Date.parse(balanceDay + 'T00:00:00+07:00') + 86_400_000)
-        const laterTrade = await db.transaction.findFirst({
-          where: { accountId: resolvedAccountId, txnDate: { gte: nextBangkokDay } },
+          where: {
+            accountId: resolvedAccountId,
+            OR: hasTime
+              ? [
+                  { balanceDate: { gt: recordedAt } },
+                  { balanceDate: dayKey, OR: [{ note: null }, { note: { not: timedCashSlip } }] },
+                ]
+              : [{ balanceDate: { gte: dayStart } }],
+          },
           select: { id: true },
         })
-        if (laterTrade) throw new StaleCashSnapshot('พบธุรกรรมหลังวันที่ของยอดเงินสด กรุณาใช้ยอดล่าสุด')
+        if (newerSnapshot) {
+          throw new StaleCashSnapshot('บัญชีนี้มียอดเงินสดที่ใหม่กว่าหรือระบุลำดับเวลาไม่ได้ กรุณาตรวจยอดล่าสุดก่อนบันทึก')
+        }
+        const laterTrade = await db.transaction.findFirst({
+          where: { userId, accountId: resolvedAccountId, txnDate: hasTime ? { gt: recordedAt } : { gte: dayStart } },
+          select: { id: true },
+        })
+        if (laterTrade) {
+          throw new StaleCashSnapshot(hasTime
+            ? 'พบธุรกรรมหลังเวลาของยอดเงินสด กรุณาใช้ยอดจากสลิปที่ใหม่กว่า'
+            : 'พบธุรกรรมตั้งแต่วันเดียวกับสลิป กรุณาระบุเวลาที่แสดงบนสลิปหรือใช้ยอดล่าสุด')
+        }
 
         const updated = await db.investmentAccount.update({
           where: { id: resolvedAccountId },
@@ -198,20 +241,20 @@ export async function POST(req: NextRequest) {
           where: {
             accountId_balanceDate: {
               accountId: resolvedAccountId,
-              balanceDate: dayStart,
+              balanceDate: recordedAt,
             },
           },
           update: {
             cashAmount: cash.cashAmount,
             accruedInterest: cash.accruedInterest || 0,
-            note: 'อัปเดตจากภาพถ่ายสลิปเงินสด',
+            note,
           },
           create: {
             accountId: resolvedAccountId,
-            balanceDate: dayStart,
+            balanceDate: recordedAt,
             cashAmount: cash.cashAmount,
             accruedInterest: cash.accruedInterest || 0,
-            note: 'อัปเดตจากภาพถ่ายสลิปเงินสด',
+            note,
           },
         })
 
@@ -227,12 +270,13 @@ export async function POST(req: NextRequest) {
       success: true,
       importedTransactionsCount: createdTransactions.length,
       updatedCashAccountsCount: updatedCashAccounts.length,
+      coveredByCashSnapshotCount: createdTransactions.filter(row => row.coveredByCashSnapshot).length,
       transactions: createdTransactions,
       cashAccounts: updatedCashAccounts,
       message: `บันทึกรายการสำเร็จ ${createdTransactions.length} รายการ และปรับปรุงยอดเงินสด ${updatedCashAccounts.length} บัญชี`,
     })
   } catch (error: any) {
-    if (error instanceof LedgerRequestError) return NextResponse.json({ error: error.message }, { status: error.status })
+    if (error instanceof LedgerRequestError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status })
     if (error instanceof StaleCashSnapshot) return NextResponse.json({ error: error.message }, { status: 409 })
     console.error('[transactions/batch POST]', error)
     return NextResponse.json(

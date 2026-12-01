@@ -730,7 +730,7 @@ export function buildDailyAnalyticsSeries(params: BuildDailySeriesParams): {
           }
         }
       } else if (txnType === 'DIVIDEND') {
-        const divNetBase = Math.max(0, (totalAmt > 0 ? totalAmt : qty * price - tax) * fx)
+        const divNetBase = Math.max(0, totalAmt * fx)
         dividendFlow += divNetBase
         cumDividends += divNetBase
         if (hasExplicitCashLedger) {

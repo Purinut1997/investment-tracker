@@ -3,7 +3,7 @@ import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
 import { calculateTaxReportFIFO } from '@/lib/analytics/tax-fifo'
 import { getUserAssetSplitsMap } from '@/lib/analytics/stock-splits'
-import { getExchangeRate } from '@/lib/market-data/frankfurter'
+import { getValuationRates } from '@/lib/market-data/frankfurter'
 
 export async function GET(req: NextRequest) {
   const session = await auth()
@@ -41,11 +41,12 @@ export async function GET(req: NextRequest) {
     const distinctAssetIds = Array.from(new Set(txns.map((t) => t.assetId).filter(Boolean)))
 
     // Fetch live FX rate and effective stock splits in parallel
-    const [usdThbRateRaw, splitsByAsset] = await Promise.all([
-      getExchangeRate('USD', 'THB'),
+    const [rates, splitsByAsset] = await Promise.all([
+      getValuationRates(['USD'], 'THB'),
       getUserAssetSplitsMap(session.user.id, distinctAssetIds),
     ])
-    const usdThbRate = usdThbRateRaw ?? 35.5
+    const fx = rates.USD
+    if (!fx) return NextResponse.json({ error: 'ไม่มีอัตรา USD/THB สำหรับจัดทำรายงาน' }, { status: 503 })
 
     const formattedTxns = txns.map((t) => ({
       id: t.id,
@@ -64,12 +65,14 @@ export async function GET(req: NextRequest) {
       fee: Number(t.fee || 0),
       taxWithheld: Number(t.taxWithheld || 0),
       totalAmount: Number(t.totalAmount),
+      dividendGrossAmount: t.dividendGrossAmount === null ? null : Number(t.dividendGrossAmount),
+      dividendNetOnly: t.dividendNetOnly,
       accountName: t.account?.accountName || 'บัญชีหลัก',
     }))
 
-    const report = calculateTaxReportFIFO(formattedTxns, year, usdThbRate, splitsByAsset)
+    const report = calculateTaxReportFIFO(formattedTxns, year, fx.rate, splitsByAsset)
 
-    return NextResponse.json(report)
+    return NextResponse.json({ ...report, fxReference: { source: fx.source, asOf: fx.asOf } })
   } catch (error) {
     console.error('[tax-report generate GET]', error)
     return NextResponse.json({ error: 'Failed to generate tax report' }, { status: 500 })

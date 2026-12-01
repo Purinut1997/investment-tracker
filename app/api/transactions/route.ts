@@ -1,6 +1,7 @@
+import { checkDividendDuplicate, dividendInput, dividendReceipt } from '@/lib/analytics/dividend-receipts'
 import { LedgerRequestError, withLedgerRequest } from '@/lib/analytics/ledger-request'
 import { Prisma } from '@prisma/client'
-import { applyLedgerCash, withLedgerTransaction } from '@/lib/analytics/transaction-ledger'
+import { applyLedgerCash, isCoveredByConfirmedCash, latestConfirmedCash, withLedgerTransaction } from '@/lib/analytics/transaction-ledger'
 /**
  * GET/POST /api/transactions
  * List user's transactions (paginated) or create new one.
@@ -19,14 +20,16 @@ const CreateTransactionSchema = z.object({
   assetId: z.string().min(1),
   txnDate: z.string().datetime({ offset: true }),
   txnType: z.enum(['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW', 'FEE']),
-  quantity: z.number().positive(),
-  pricePerUnit: z.number().nonnegative(),
+  quantity: z.number().positive().optional(),
+  pricePerUnit: z.number().nonnegative().optional(),
+  ...dividendInput,
   fee: z.number().nonnegative().default(0),
   taxWithheld: z.number().nonnegative().default(0),
   note: z.string().max(500).optional(),
   source: z.enum(['manual', 'quick_add', 'quick_add_photo', 'csv_import']).default('manual'),
   syncCashBalance: z.boolean().optional(),
-})
+}).refine(item => item.txnType === 'DIVIDEND' || (item.quantity !== undefined && item.pricePerUnit !== undefined),
+  { message: 'กรุณาระบุจำนวนและราคาต่อหน่วย' })
 
 export async function GET(req: NextRequest) {
   const session = await auth()
@@ -143,9 +146,10 @@ export async function POST(req: NextRequest) {
 
     const data = parsed.data
 
-    const totalAmount = getTransactionNetAmount(data.txnType, data.quantity, data.pricePerUnit, data.fee, data.taxWithheld)
+    const dividend = data.txnType === 'DIVIDEND' ? dividendReceipt(data) : null
+    const totalAmount = dividend?.totalAmount ?? getTransactionNetAmount(data.txnType, data.quantity!, data.pricePerUnit!, data.fee, data.taxWithheld)
     const shouldSync = data.syncCashBalance ?? data.source !== 'csv_import'
-    const delta = shouldSync ? getTransactionCashDelta(data.txnType, totalAmount) : 0
+    const txnDate = new Date(data.txnDate)
 
     const transaction = await withLedgerRequest(session.user.id, 'transaction', req.headers.get('Idempotency-Key'), data, async tx => {
       // Verify account belongs to user
@@ -164,20 +168,26 @@ export async function POST(req: NextRequest) {
 
       if (account.currency !== asset.currency) throw new LedgerRequestError('สกุลเงินบัญชีต้องตรงกับสกุลสินทรัพย์', 400)
 
+      if (dividend) await checkDividendDuplicate(tx, { accountId: data.accountId, asset, txnDate,
+        receipt: dividend, allowPotentialDuplicate: data.allowPotentialDuplicate })
+      const coveredByCashSnapshot = shouldSync && isCoveredByConfirmedCash(await latestConfirmedCash(tx, data.accountId), txnDate)
+      const sync = shouldSync && !coveredByCashSnapshot
+      const delta = sync ? getTransactionCashDelta(data.txnType, totalAmount) : 0
       const created = await tx.transaction.create({
         data: {
           userId: session.user.id,
           accountId: data.accountId,
           assetId: data.assetId,
-          txnDate: new Date(data.txnDate),
+          txnDate,
           txnType: data.txnType,
-          quantity: data.quantity,
-          pricePerUnit: data.pricePerUnit,
+          quantity: data.quantity ?? 0,
+          pricePerUnit: data.pricePerUnit ?? 0,
           fee: data.fee,
           taxWithheld: data.taxWithheld,
           totalAmount,
+          ...(dividend ?? {}),
           cashDeltaApplied: delta,
-          cashSyncEnabled: shouldSync,
+          cashSyncEnabled: sync,
           note: data.note,
           source: data.source,
         },
@@ -188,14 +198,14 @@ export async function POST(req: NextRequest) {
       })
 
       await applyLedgerCash(tx, data.accountId, delta)
-      return created
+      return { ...created, coveredByCashSnapshot }
     })
 
     invalidateUserHoldingsCache(session.user.id)
 
     return NextResponse.json(transaction, { status: 201 })
   } catch (error) {
-    if (error instanceof LedgerRequestError) return NextResponse.json({ error: error.message }, { status: error.status })
+    if (error instanceof LedgerRequestError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status })
     console.error('[transactions POST]', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }

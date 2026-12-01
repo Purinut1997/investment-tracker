@@ -583,7 +583,7 @@ export default function RadarPage() {
                   Gemini AI Strategic Executive Briefing
                 </h3>
                 <p className="text-xs text-slate-400">
-                  สังเคราะห์และเจาะลึกยุทธศาสตร์พอร์ตด้วยโมเดล {aiBriefing?.modelUsed || 'Gemini 2.5'}
+                  {aiBriefing?.modelUsed ? `วิเคราะห์ด้วย ${aiBriefing.modelUsed}` : 'วิเคราะห์ความเสี่ยงและจัดลำดับสิ่งที่ควรตรวจในพอร์ต'}
                 </p>
               </div>
             </div>
@@ -616,9 +616,13 @@ export default function RadarPage() {
                 <Sparkles className="w-6 h-6" />
               </div>
               <div className="max-w-md mx-auto space-y-1">
-                <h4 className="text-sm font-bold text-white">ยังไม่มีบทวิเคราะห์ยุทธศาสตร์สดของพอร์ต</h4>
+                <h4 className="text-sm font-bold text-white">
+                  {data?.aiBriefingStale ? 'บทวิเคราะห์เดิมอ้างอิงข้อมูลคนละชุด' : 'ยังไม่มีบทวิเคราะห์สำหรับพอร์ตนี้'}
+                </h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  คลิกปุ่มด้านล่างเพื่อให้ Gemini AI ประมวลผลจุดเสี่ยง สภาพคล่อง และคำนวณ 3 ยุทธศาสตร์สำคัญที่ควรลงมือทำทันที
+                  {data?.aiBriefingStale
+                    ? 'สแกนใหม่เพื่อใช้ข้อมูลพอร์ตและกฎการลงทุนล่าสุด'
+                    : 'สแกนเพื่อดูจุดเสี่ยง สภาพคล่อง และสิ่งที่ควรทำต่อ'}
                 </p>
               </div>
               <button

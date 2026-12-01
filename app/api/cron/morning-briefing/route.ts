@@ -1,4 +1,5 @@
 import { advisorFlags } from '@/lib/ai/advisor-rollout'
+import { dailyBriefPortfolioKey, dailyBriefTag } from '@/lib/ai/daily-brief-freshness'
 import { generateAdvisorBrief, readAdvisorBrief } from '@/lib/ai/advisor-daily'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
@@ -89,11 +90,14 @@ export async function GET(req: NextRequest) {
         }
 
         if (!flags.daily) {
-          const existingBriefLog = await readAdvisorBrief(userId, todayStr)
+          const existingBriefLog = await readAdvisorBrief(userId, todayStr, null)
 
           if (!existingBriefLog) {
             // Calculate user's current holdings
-            const holdingsResult = await calculateUserHoldings(userId, baseCurrency)
+            const [holdingsResult, portfolioKey] = await Promise.all([
+              calculateUserHoldings(userId, baseCurrency),
+              dailyBriefPortfolioKey(userId),
+            ])
             if (holdingsResult.holdings && holdingsResult.holdings.length > 0) {
               // Scan technical triggers for top holdings
               const topHoldings = holdingsResult.holdings.slice(0, 8)
@@ -121,6 +125,7 @@ export async function GET(req: NextRequest) {
                 const prompt = `
   [AI Daily Investment Strategist — สรุปเช้าและแผนปฏิบัติการรายวัน]
   [daily-brief:v2]
+  ${dailyBriefTag(portfolioKey)}
   คุณคือ Senior Portfolio Strategist สรุปทิศทางตลาดและแผนปฏิบัติการลงทุนรายวัน วันที่ ${todayStr}:
 
   [ข้อมูลสภาวะตลาดวันนี้]

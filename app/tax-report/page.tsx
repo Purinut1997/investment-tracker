@@ -24,6 +24,7 @@ import {
 } from 'lucide-react'
 import { exportTaxReportToExcel } from '@/lib/export/tax-excel-export'
 import { TaxExportModal } from '@/components/export/TaxExportModal'
+import { formatTaxFxReference, type IncompleteTaxSale } from '@/lib/analytics/tax-fifo'
 
 // Helper: format a number with the correct currency symbol
 function fmt(value: number, currency: 'USD' | 'THB', opts?: { prefix?: boolean }) {
@@ -169,7 +170,8 @@ export default function TaxReportPage() {
   const taxAssessment = foreignIncomeAssessment(repatriated)
 
   // Load persistent latest AI tax explanation for this year from database
-  const explanationKey = `/api/tax-report/explain?year=${selectedYear}&repatriated=${repatriated}`
+  const incompleteSales: IncompleteTaxSale[] = report?.incompleteSales ?? []
+  const explanationKey = `/api/tax-report/explain?year=${selectedYear}&repatriated=${repatriated}&incompleteSales=${incompleteSales.length}`
   const { data: cachedTaxAi } = useSWR(
     explanationKey,
     { revalidateOnFocus: false }
@@ -179,7 +181,7 @@ export default function TaxReportPage() {
   const currentModel = cachedTaxAi?.modelUsed
   const currentUpdatedAt = cachedTaxAi?.updatedAt
 
-  const usdThbRate: number = report?.usdThbRate ?? 35.5
+  const usdThbRate: number = report?.usdThbRate ?? 0
 
   const [exportModalOpen, setExportModalOpen] = useState(false)
 
@@ -195,6 +197,9 @@ export default function TaxReportPage() {
         body: JSON.stringify({
           year: selectedYear,
           usdThbRate,
+          fxSource: report.fxReference?.source,
+          incompleteSales: incompleteSales.length,
+          netOnlyDividends: report.dividends.netOnlyCount ?? 0,
           repatriated,
           dividends: {
             totalDividendGrossUSD: report.dividends.totalDividendGrossUSD,
@@ -280,6 +285,29 @@ export default function TaxReportPage() {
           }
         />
 
+        {incompleteSales.length > 0 && (
+          <details open className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+            <summary className="cursor-pointer font-semibold">รายการขายที่ต้นทุนไม่ครบ · {incompleteSales.length} รายการ</summary>
+            <p className="mt-2">ยอดสรุปกำไรใช้เฉพาะรายการที่จับคู่ต้นทุนได้ครบ ตรวจประวัติซื้อหรือข้อมูลโอนเข้าของรายการด้านล่าง</p>
+            <ul className="mt-3 space-y-2">
+              {incompleteSales.map(sale => (
+                <li key={sale.id} className="flex flex-wrap gap-x-3 gap-y-1">
+                  <span className="font-semibold">{sale.ticker}</span>
+                  <span>{new Date(sale.sellDate).toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' })}</span>
+                  {sale.accountName && <span>{sale.accountName}</span>}
+                  <span>ขาดต้นทุน {sale.unmatchedQuantity.toLocaleString('th-TH', { maximumFractionDigits: 9 })} จาก {sale.quantity.toLocaleString('th-TH', { maximumFractionDigits: 9 })} หน่วย</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
+        {report?.dividends.netOnlyCount > 0 && (
+          <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">
+            ปันผล {report.dividends.netOnlyCount} รายการมีเฉพาะยอดสุทธิ ยอดรวมก่อนหักและภาษีรวมเฉพาะรายการที่มีข้อมูล
+          </p>
+        )}
+
         {/* Legal Disclaimer Banner — correct Thai tax rules per ป.161/2566 */}
         <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-3 text-xs text-amber-200/90 leading-relaxed shadow-lg shadow-amber-500/5">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -297,10 +325,12 @@ export default function TaxReportPage() {
         {/* Info bar: FX Rate + Repatriation toggle */}
         {report && (
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#181C25] border border-white/[0.06] text-xs text-slate-400">
-              <span className="text-slate-500">อัตราแลกเปลี่ยนอ้างอิง:</span>
-              <span className="font-mono font-semibold text-slate-300">1 USD = ฿{usdThbRate.toFixed(2)} THB</span>
-              <span className="w-px h-4 bg-white/10 mx-1" />
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 rounded-xl bg-[#181C25] border border-white/[0.06] text-xs text-slate-400">
+              <span className="font-mono font-semibold text-slate-300">อัตราเทียบยอด 1 USD = ฿{usdThbRate.toFixed(2)} THB</span>
+              <span className={report.fxReference?.source === 'Frankfurter' ? 'text-slate-400' : 'text-amber-300'}>
+                {formatTaxFxReference(report.fxReference)}
+              </span>
+              <span className="basis-full text-slate-400">ยอดแปลงจาก USD เป็นค่าประมาณจากอัตราเดียวทั้งรายงาน</span>
               <span className={showTHB ? 'text-amber-400 font-semibold' : 'text-slate-500'}>
                 {showTHB ? '⚡ โหมดเงินบาท' : 'โหมดสกุลเงินเดิม'}
               </span>
@@ -566,9 +596,10 @@ export default function TaxReportPage() {
                         <th>สัญลักษณ์ (Ticker)</th>
                         <th className="text-center">สกุลเงิน</th>
                         <th className="text-right">ยอดก่อนหักภาษี (Gross)</th>
-                        <th className="text-right">ภาษีหัก ณ ที่จ่าย (10%)</th>
+                        <th className="text-right">ภาษีหัก ณ ที่จ่าย</th>
+                        <th className="text-right">ค่าธรรมเนียม</th>
                         <th className="text-right">ยอดสุทธิ (Net)</th>
-                        {!showTHB && <th className="text-right text-amber-400/70">เทียบเท่า (฿ THB)</th>}
+                        {!showTHB && <th className="text-right text-amber-400/70">ยอดสุทธิเทียบเท่า (฿ THB)</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -577,7 +608,8 @@ export default function TaxReportPage() {
                         const sym = showTHB ? '฿' : (isUSD ? '$' : '฿')
                         const gross = showTHB ? (item.amountTHB ?? item.amount) : item.amount
                         const tax = showTHB ? (item.taxWithheldTHB ?? item.taxWithheld) : item.taxWithheld
-                        const net = gross - tax
+                        const fee = showTHB ? item.feeTHB : item.fee
+                        const net = showTHB ? item.netAmountTHB : item.netAmount
 
                         return (
                           <tr key={idx} className="transition-colors">
@@ -591,17 +623,20 @@ export default function TaxReportPage() {
                               </span>
                             </td>
                             <td className="text-right text-white tabular-nums font-mono">
-                              {sym}{Number(gross).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                              {item.netOnly ? '—' : `${sym}${Number(gross).toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
                             </td>
                             <td className="text-right text-rose-400 tabular-nums font-mono">
-                              -{sym}{Number(tax).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                              {item.netOnly ? '—' : `${sym}${Number(tax).toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
+                            </td>
+                            <td className="text-right text-slate-300 tabular-nums font-mono">
+                              {item.netOnly ? '—' : `${sym}${Number(fee).toLocaleString('en-US', { minimumFractionDigits: 2 })}`}
                             </td>
                             <td className="text-right font-bold text-emerald-400 tabular-nums font-mono">
                               {sym}{Number(net).toLocaleString('en-US', { minimumFractionDigits: 2 })}
                             </td>
                             {!showTHB && (
                               <td className="text-right tabular-nums font-mono text-slate-500 text-[11px]">
-                                ≈ ฿{Number(item.amountTHB ?? item.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                                ≈ ฿{Number(item.netAmountTHB).toLocaleString('en-US', { minimumFractionDigits: 2 })}
                               </td>
                             )}
                           </tr>

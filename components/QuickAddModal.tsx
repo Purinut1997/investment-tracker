@@ -63,6 +63,8 @@ interface ExtractedTxn {
   pricePerUnit: number
   fee: number
   taxWithheld: number
+  brokerReference?: string
+  dividendGrossAmount?: number
   totalAmount: number
   currency: string
   txnDate: string
@@ -84,6 +86,10 @@ interface ExtractedCash {
   balanceDate?: string
   selected: boolean
 }
+
+const bangkokSlipDateTime = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Bangkok', dateStyle: 'short', timeStyle: 'medium',
+})
 
 function toReviewRows(data: ReturnType<typeof normalizeExtraction>) {
   const txns: ExtractedTxn[] = data.transactions.map((txn) => ({
@@ -281,6 +287,12 @@ export function QuickAddModal({
   const [newAccountType, setNewAccountType] = useState<AccountTypeValue>('brokerage')
   const [newAccountCurrency, setNewAccountCurrency] = useState('THB')
 
+  const [dividendMode, setDividendMode] = useState<'gross' | 'net' | 'perShare'>('gross')
+  const [dividendAmount, setDividendAmount] = useState('')
+  const [brokerReference, setBrokerReference] = useState('')
+  const [duplicateWarning, setDuplicateWarning] = useState<'manual' | 'batch' | null>(null)
+  const [allowPotentialDuplicate, setAllowPotentialDuplicate] = useState(false)
+
   // Manual Form State
   const [formData, setFormData] = useState({
     accountId: '',
@@ -288,7 +300,7 @@ export function QuickAddModal({
     market: (initialData?.market || 'US') as Market,
     assetType: 'stock' as AssetType,
     assetName: initialData?.assetName || '',
-    txnDate: new Date().toISOString().split('T')[0],
+    txnDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()),
     txnType: (initialData?.action || 'BUY') as TransactionType,
     quantity: '',
     pricePerUnit: initialData?.price ? String(initialData.price) : '',
@@ -486,7 +498,12 @@ export function QuickAddModal({
   const priceNum = parseFloat(formData.pricePerUnit) || 0
   const feeNum = parseFloat(formData.fee) || 0
   const taxNum = parseFloat(formData.taxWithheld) || 0
-  const totalAmount = calculateTxnTotal(formData.txnType, quantityNum, priceNum, feeNum, taxNum).toFixed(2)
+  const isDividend = formData.txnType === 'DIVIDEND'
+  const isDirectDividend = isDividend && dividendMode !== 'perShare'
+  const isNetOnly = isDividend && dividendMode === 'net'
+  const totalAmount = (isDirectDividend
+    ? (Number(dividendAmount) || 0) - (isNetOnly ? 0 : feeNum + taxNum)
+    : calculateTxnTotal(formData.txnType, quantityNum, priceNum, feeNum, taxNum)).toFixed(2)
 
   // ESC key dismiss and body scroll lock
   useEffect(() => {
@@ -704,6 +721,17 @@ export function QuickAddModal({
           if (amount <= 0) throw new Error(`${label}: กรุณาระบุยอดเงิน`)
           return { ...txn, ticker: txn.ticker || 'CASH', quantity: 1, pricePerUnit: amount, totalAmount: amount }
         }
+        if (txn.txnType === 'DIVIDEND' && txn.dividendGrossAmount !== undefined) {
+          const net = Number((txn.dividendGrossAmount - txn.taxWithheld - txn.fee).toFixed(12))
+          if (net < 0 || (txn.totalAmount > 0 && Math.abs(net - txn.totalAmount) > 0.02)) {
+            throw new Error(`${label}: ตรวจยอดก่อนหัก ภาษี และยอดสุทธิจากสลิป`)
+          }
+          return { ...txn, totalAmount: net }
+        }
+        if (txn.txnType === 'DIVIDEND' && (!(quantity > 0) || !(pricePerUnit > 0))) {
+          if (txn.totalAmount > 0) return txn
+          throw new Error(`${label}: ระบุยอดปันผลสุทธิที่รับจริง หรือกรอกจำนวนและปันผลต่อหน่วย`)
+        }
         const gross = txn.txnType === 'BUY' ? txn.totalAmount - txn.fee : txn.totalAmount + txn.fee + txn.taxWithheld
         if (txn.totalAmount > 0 && gross > 0) {
           if (quantity > 0 && pricePerUnit <= 0) pricePerUnit = gross / quantity
@@ -754,8 +782,17 @@ export function QuickAddModal({
             assetType: t.assetType || 'stock',
             txnDate: isoDate,
             txnType: t.txnType,
-            quantity: Number(t.quantity),
-            pricePerUnit: Number(t.pricePerUnit),
+            quantity: t.quantity > 0 ? Number(t.quantity) : undefined,
+            pricePerUnit: t.pricePerUnit > 0 ? Number(t.pricePerUnit) : undefined,
+            ...(t.txnType === 'DIVIDEND' && {
+              brokerReference: t.brokerReference,
+              dividendGrossAmount: t.dividendGrossAmount,
+              allowPotentialDuplicate: duplicateWarning === 'batch' && allowPotentialDuplicate,
+              ...((!t.quantity || !t.pricePerUnit) && {
+                dividendNetAmount: Number(t.totalAmount),
+                ...((t.dividendGrossAmount === undefined && (t.fee || t.taxWithheld)) && { dividendGrossAmount: Number((t.totalAmount + t.fee + t.taxWithheld).toFixed(12)) }),
+              }),
+            }),
             fee: Number(t.fee || 0),
             taxWithheld: Number(t.taxWithheld || 0),
             totalAmount: Number(t.totalAmount),
@@ -776,7 +813,17 @@ export function QuickAddModal({
       })
       const res = await fetch('/api/transactions/batch', pending.request)
 
+      if (res.status === 409) {
+        const conflict = await res.json()
+        if (conflict.code === 'POTENTIAL_DIVIDEND_DUPLICATE') {
+          setDuplicateWarning('batch')
+          setAllowPotentialDuplicate(false)
+        }
+        throw new Error(conflict.error || 'กรุณาตรวจรายการก่อนบันทึก')
+      }
       const json = await parseResponseJson(res, 'บันทึกรายการแบบกลุ่มล้มเหลว')
+      setDuplicateWarning(null)
+      setAllowPotentialDuplicate(false)
       pending.confirmed()
 
       // Revalidate all caches including parameterized queries
@@ -784,6 +831,7 @@ export function QuickAddModal({
       mutate((key) => typeof key === 'string' && key.startsWith('/api/accounts'))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/cash-wallet'))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/portfolio'))
+      mutate((key) => typeof key === 'string' && key.startsWith('/api/daily-plan'))
 
       const totalCount = sanitizedTxns.length + selectedCash.length
       const totalInvested = sanitizedTxns.reduce((sum, t) => sum + (Number(t.totalAmount) || 0), 0)
@@ -793,7 +841,9 @@ export function QuickAddModal({
         isOpen: true,
         type: 'success',
         title: '🎉 บันทึกรายการเรียบร้อยแล้ว!',
-        description: `ระบบได้บันทึกธุรกรรมทั้งหมด ${totalCount} รายการเข้าสู่พอร์ตของคุณเรียบร้อยแล้ว พร้อมอัปเดตยอดกระเป๋าเงินสดและต้นทุนเฉลี่ยทันที`,
+        description: json.coveredByCashSnapshotCount > 0
+          ? `บันทึกแล้ว ${totalCount} รายการ · ${json.coveredByCashSnapshotCount} ธุรกรรมอยู่ในช่วงยอดเงินสดที่ยืนยันแล้ว จึงบันทึกเฉพาะประวัติ`
+          : `บันทึกแล้ว ${totalCount} รายการและอัปเดตพอร์ต`,
         details: [
           { label: 'จำนวนรายการ', value: `${totalCount} รายการ`, color: 'text-emerald-400' },
           {
@@ -996,8 +1046,12 @@ export function QuickAddModal({
       setError('กรุณาระบุชื่อย่อสินทรัพย์ (Ticker)')
       return
     }
-    if (quantityNum <= 0) {
+    if (!isDirectDividend && quantityNum <= 0) {
       setError('จำนวนสินทรัพย์ต้องมากกว่า 0')
+      return
+    }
+    if (isDirectDividend && (!dividendAmount.trim() || Number(totalAmount) < 0)) {
+      setError('ตรวจยอดปันผล ภาษี และค่าธรรมเนียมตามสลิป')
       return
     }
     if (priceNum < 0) {
@@ -1060,12 +1114,19 @@ export function QuickAddModal({
       const pending = await prepareTransactionSubmit(manualAttempts.current, 'transaction', {
         accountId,
         assetId: assetData.id,
-        txnDate: new Date(formData.txnDate).toISOString(),
+        txnDate: new Date(formData.txnDate + (isDividend ? 'T00:00:00+07:00' : '')).toISOString(),
         txnType: formData.txnType,
-        quantity: quantityNum,
-        pricePerUnit: priceNum,
-        fee: feeNum,
-        taxWithheld: taxNum,
+        quantity: isDirectDividend ? undefined : quantityNum,
+        pricePerUnit: isDirectDividend ? undefined : priceNum,
+        fee: isNetOnly ? 0 : feeNum,
+        taxWithheld: isNetOnly ? 0 : taxNum,
+        ...(isDividend && {
+          brokerReference: brokerReference.trim() || undefined,
+          allowPotentialDuplicate: duplicateWarning === 'manual' && allowPotentialDuplicate,
+          ...(isDirectDividend && (isNetOnly
+            ? { dividendNetAmount: Number(dividendAmount) }
+            : { dividendGrossAmount: Number(dividendAmount) })),
+        }),
         note: formData.note || undefined,
         source: tab === 'ai' ? 'quick_add' : 'manual',
       })
@@ -1073,15 +1134,22 @@ export function QuickAddModal({
 
       if (!txnRes.ok) {
         const errJson = await txnRes.json()
+        if (errJson.code === 'POTENTIAL_DIVIDEND_DUPLICATE') {
+          setDuplicateWarning('manual')
+          setAllowPotentialDuplicate(false)
+        }
         throw new Error(errJson.error || 'บันทึกธุรกรรมล้มเหลว')
       }
-      await parseResponseJson(txnRes, 'บันทึกธุรกรรมล้มเหลว')
+      const savedTransaction = await parseResponseJson(txnRes, 'บันทึกธุรกรรมล้มเหลว')
+      setDuplicateWarning(null)
+      setAllowPotentialDuplicate(false)
       pending.confirmed()
 
       mutate((key) => typeof key === 'string' && key.startsWith('/api/transactions'))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/accounts'))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/cash-wallet'))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/portfolio'))
+      mutate((key) => typeof key === 'string' && key.startsWith('/api/daily-plan'))
 
       const unitWord = getAssetUnitLabel(formData.ticker, formData.assetType)
       const currSymPopup = formData.market === 'TH' ? '฿' : '$'
@@ -1090,7 +1158,10 @@ export function QuickAddModal({
         isOpen: true,
         type: 'success',
         title: 'บันทึกธุรกรรมเรียบร้อยแล้ว!',
-        description: `บันทึกรายการ ${formData.txnType} ${formData.ticker.toUpperCase()} จำนวน ${formData.quantity} ${unitWord} เข้าสู่ระบบเรียบร้อยแล้ว`,
+        description: savedTransaction.coveredByCashSnapshot
+          ? 'บันทึกในประวัติแล้ว รายการอยู่ในช่วงที่ยอดเงินสดที่ยืนยันครอบคลุม จึงใช้ยอดเงินสดเดิม'
+          : isDividend ? `บันทึกเงินปันผล ${submitTicker} ตามยอดรับจริงแล้ว`
+          : `บันทึก ${formData.txnType} ${formData.ticker.toUpperCase()} จำนวน ${formData.quantity} ${unitWord} เรียบร้อยแล้ว`,
         details: [
           { label: 'ประเภท', value: formData.txnType, color: 'text-indigo-400' },
           { label: 'สินทรัพย์', value: formData.ticker.toUpperCase(), color: 'text-emerald-400' },
@@ -1521,7 +1592,7 @@ export function QuickAddModal({
                             </div>
 
                             <div>
-                              <label className="text-[10px] text-zinc-400 block mb-0.5">วันที่ทำรายการ</label>
+                              <label className="text-[10px] text-zinc-400 block mb-0.5">{txn.txnType === 'DIVIDEND' ? 'วันที่เงินเข้าจริง' : 'วันที่ทำรายการ'}</label>
                               <input
                                 type="date"
                                 value={txn.txnDate ? txn.txnDate.split('T')[0] : ''}
@@ -1539,6 +1610,30 @@ export function QuickAddModal({
                               </span>
                             </div>
                           </div>
+                          {txn.txnType === 'DIVIDEND' && (
+                            <div className="grid grid-cols-2 gap-2 pt-2 text-xs sm:grid-cols-3">
+                              <label className="text-slate-400">ยอดสุทธิที่รับจริง
+                                <input type="number" min="0" step="any" value={txn.totalAmount}
+                                  onChange={e => handleUpdateTxn(idx, { totalAmount: Number(e.target.value) })}
+                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                              </label>
+                              <label className="text-slate-400">ยอดก่อนหัก (ถ้ามี)
+                                <input type="number" min="0" step="any" value={txn.dividendGrossAmount ?? ''}
+                                  onChange={e => handleUpdateTxn(idx, { dividendGrossAmount: e.target.value ? Number(e.target.value) : undefined })}
+                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                              </label>
+                              <label className="text-slate-400">ภาษีตามสลิป
+                                <input type="number" min="0" step="any" value={txn.taxWithheld}
+                                  onChange={e => handleUpdateTxn(idx, { taxWithheld: Number(e.target.value) })}
+                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                              </label>
+                              <label className="text-slate-400">เลขอ้างอิง (ถ้ามี)
+                                <input maxLength={120} value={txn.brokerReference ?? ''}
+                                  onChange={e => handleUpdateTxn(idx, { brokerReference: e.target.value })}
+                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                              </label>
+                            </div>
+                          )}
                         </div>
                       )
                     })}
@@ -1570,72 +1665,88 @@ export function QuickAddModal({
                     </div>
                   </div>
 
+                  <p className="text-xs text-slate-400">ใช้วันที่และเวลาตามสลิป (เวลาไทย) หากสลิปไม่มีเวลาให้เว้นช่องเวลาไว้</p>
                   <div className="space-y-1.5">
-                    {extractedCash.map((cash, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between p-2 rounded-lg bg-[#181C25] border border-white/10 text-xs"
-                      >
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setExtractedCash((prev) =>
-                                prev.map((c, i) => (i === idx ? { ...c, selected: !c.selected } : c))
-                              )
-                            }}
-                            className="text-zinc-400 hover:text-white cursor-pointer"
-                          >
-                            {cash.selected ? (
-                              <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
-                            ) : (
-                              <Square className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          <div className="flex flex-wrap gap-2">
-                            <select
-                              value={cash.matchedAccountId}
-                              aria-label="บัญชีสำหรับยอดเงินสด"
-                              className="rounded border border-white/10 bg-[#12151C] px-2 py-1 text-white"
-                              onChange={(event) => {
-                                const account = accounts.find((item) => item.id === event.target.value)
-                                setExtractedCash((prev) => prev.map((balance, i) => i === idx ? {
-                                  ...balance,
-                                  matchedAccountId: account?.id || '',
-                                  accountName: account?.accountName || balance.accountName,
-                                  accountType: account?.accountType || balance.accountType,
-                                } : balance))
+                    {extractedCash.map((cash, idx) => {
+                      const [date, time = ''] = cash.balanceDate?.includes('T')
+                        ? bangkokSlipDateTime.format(new Date(cash.balanceDate)).split(' ')
+                        : [cash.balanceDate ?? '']
+                      const setBalanceDate = (day: string, clock: string) => {
+                        const balanceDate = day && clock ? `${day}T${clock}+07:00` : day
+                        setExtractedCash((prev) => prev.map((balance, i) => i === idx ? { ...balance, balanceDate } : balance))
+                      }
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between p-2 rounded-lg bg-[#181C25] border border-white/10 text-xs"
+                        >
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExtractedCash((prev) =>
+                                  prev.map((c, i) => (i === idx ? { ...c, selected: !c.selected } : c))
+                                )
                               }}
+                              className="text-zinc-400 hover:text-white cursor-pointer"
                             >
-                              <option value="">{cash.accountName || 'เลือกบัญชี'}</option>
-                              {accounts.filter((account) => account.currency === cash.currency).map((account) => (
-                                <option key={account.id} value={account.id}>{account.accountName}</option>
-                              ))}
-                            </select>
-                            <input
-                              type="date"
-                              value={cash.balanceDate?.slice(0, 10) || ''}
-                              aria-label="วันที่ยอดเงินสด"
-                              className="rounded border border-white/10 bg-[#12151C] px-2 py-1 text-white"
-                              onChange={(event) => {
-                                const date = event.target.value
-                                setExtractedCash((prev) => prev.map((balance, i) => i === idx ? { ...balance, balanceDate: date } : balance))
-                              }}
-                            />
+                              {cash.selected ? (
+                                <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Square className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <div className="flex flex-wrap gap-2">
+                              <select
+                                value={cash.matchedAccountId}
+                                aria-label="บัญชีสำหรับยอดเงินสด"
+                                className="rounded border border-white/10 bg-[#12151C] px-2 py-1 text-white"
+                                onChange={(event) => {
+                                  const account = accounts.find((item) => item.id === event.target.value)
+                                  setExtractedCash((prev) => prev.map((balance, i) => i === idx ? {
+                                    ...balance,
+                                    matchedAccountId: account?.id || '',
+                                    accountName: account?.accountName || balance.accountName,
+                                    accountType: account?.accountType || balance.accountType,
+                                  } : balance))
+                                }}
+                              >
+                                <option value="">{cash.accountName || 'เลือกบัญชี'}</option>
+                                {accounts.filter((account) => account.currency === cash.currency).map((account) => (
+                                  <option key={account.id} value={account.id}>{account.accountName}</option>
+                                ))}
+                              </select>
+                              <input
+                                type="date"
+                                value={date}
+                                aria-label="วันที่ยอดเงินสด"
+                                className="rounded border border-white/10 bg-[#12151C] px-2 py-1 text-white"
+                                onChange={(event) => setBalanceDate(event.target.value, time)}
+                              />
+                              <input
+                                type="time"
+                                step={1}
+                                disabled={!date}
+                                value={time}
+                                aria-label="เวลายอดเงินสดตามสลิป (เวลาไทย)"
+                                className="rounded border border-white/10 bg-[#12151C] px-2 py-1 text-white"
+                                onChange={(event) => setBalanceDate(date, event.target.value)}
+                              />
+                            </div>
+                          </div>
+                          <div className="text-right font-mono">
+                            <span className="font-bold text-emerald-300">
+                              {cash.cashAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} {cash.currency}
+                            </span>
+                            {cash.accruedInterest > 0 && (
+                              <p className="text-[10px] text-zinc-400">
+                                ดอกเบี้ยสะสม: {cash.accruedInterest} {cash.currency}
+                              </p>
+                            )}
                           </div>
                         </div>
-                        <div className="text-right font-mono">
-                          <span className="font-bold text-emerald-300">
-                            {cash.cashAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} {cash.currency}
-                          </span>
-                          {cash.accruedInterest > 0 && (
-                            <p className="text-[10px] text-zinc-400">
-                              ดอกเบี้ยสะสม: {cash.accruedInterest} {cash.currency}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -1924,7 +2035,7 @@ export function QuickAddModal({
                   </select>
                 </div>
                 <div>
-                  <label className={labelClass}>วันที่ทำรายการ *</label>
+                  <label className={labelClass}>{isDividend ? 'วันที่เงินเข้าจริง *' : 'วันที่ทำรายการ *'}</label>
                   <input
                     type="date"
                     className={inputClass}
@@ -2090,8 +2201,28 @@ export function QuickAddModal({
                 </div>
               )}
 
+              {isDividend && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <label className={labelClass}>ข้อมูลบนสลิป
+                    <select aria-label="ข้อมูลบนสลิป" className={inputClass} value={dividendMode} onChange={e => setDividendMode(e.target.value as typeof dividendMode)}>
+                      <option value="gross">ยอดรวมก่อนหัก</option>
+                      <option value="net">ยอดสุทธิที่รับจริงเท่านั้น</option>
+                      <option value="perShare">จำนวนหุ้นและปันผลต่อหุ้น</option>
+                    </select>
+                  </label>
+                  {isDirectDividend && (
+                    <label className={labelClass}>{isNetOnly ? 'ยอดสุทธิที่รับจริง' : 'ยอดปันผลก่อนหัก'}
+                      <input className={inputClass} type="number" min="0" step="any" required value={dividendAmount}
+                        onChange={e => setDividendAmount(e.target.value)} />
+                    </label>
+                  )}
+                  <label className={labelClass}>เลขอ้างอิงโบรกเกอร์ (ถ้ามี)
+                    <input className={inputClass} maxLength={120} value={brokerReference} onChange={e => setBrokerReference(e.target.value)} />
+                  </label>
+                </div>
+              )}
               {/* Quantity & Price */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {!isDirectDividend && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className={labelClass}>
                     จำนวน ({getAssetUnitLabel(formData.ticker, formData.assetType)}) *
@@ -2120,7 +2251,7 @@ export function QuickAddModal({
                       ? isThai965GoldTicker(formData.ticker)
                         ? 'ราคาต่อบาททอง (THB) *'
                         : 'ราคาทองต่อออนซ์ (USD/oz) *'
-                      : 'ราคาต่อหน่วย *'}
+                      : isDividend ? 'ปันผลต่อหุ้น *' : 'ราคาต่อหน่วย *'}
                   </label>
                   <input
                     type="number"
@@ -2132,21 +2263,21 @@ export function QuickAddModal({
                     required
                   />
                 </div>
-              </div>
+              </div>}
 
               {/* Fee & Tax */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {!isNetOnly && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className={labelClass}>ค่าธรรมเนียม</label>
-                    <button
+                    {!isDividend && <button
                       type="button"
                       onClick={() => setShowFeeCalculator(!showFeeCalculator)}
                       className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 font-medium transition-colors cursor-pointer"
                     >
                       <Calculator className="w-3 h-3" />
                       <span>{showFeeCalculator ? 'ซ่อนตัวช่วยคำนวณ' : 'แจกแจงค่าธรรมเนียม'}</span>
-                    </button>
+                    </button>}
                   </div>
                   <input
                     type="number"
@@ -2168,10 +2299,10 @@ export function QuickAddModal({
                     onChange={(e) => setFormData({ ...formData, taxWithheld: e.target.value })}
                   />
                 </div>
-              </div>
+              </div>}
 
               {/* Fee Breakdown Calculator Expandable Box */}
-              {showFeeCalculator && (
+              {showFeeCalculator && !isDividend && (
                 <div className="p-3.5 rounded-xl bg-[#141722] border border-indigo-500/20 space-y-3 animate-in fade-in slide-in-from-top-2 duration-200">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-white flex items-center gap-1.5">
@@ -2292,7 +2423,7 @@ export function QuickAddModal({
                     {formData.txnType === 'SELL'
                       ? '(จำนวน × ราคา) - ค่าธรรมเนียม - ภาษี'
                       : formData.txnType === 'DIVIDEND'
-                      ? '(จำนวน × ราคา) - ภาษีหัก ณ ที่จ่าย'
+                      ? isNetOnly ? 'ตามยอดในสลิป' : 'ยอดก่อนหัก − ภาษี − ค่าธรรมเนียม'
                       : formData.txnType === 'FEE'
                       ? 'ค่าธรรมเนียม'
                       : '(จำนวน × ราคา) + ค่าธรรมเนียม'}
@@ -2324,6 +2455,12 @@ export function QuickAddModal({
     )}
   </div>
 
+        {duplicateWarning && (
+          <label className="mx-4 mb-3 flex items-center gap-2 text-xs text-amber-200">
+            <input type="checkbox" checked={allowPotentialDuplicate} onChange={event => setAllowPotentialDuplicate(event.target.checked)} />
+            ตรวจประวัติแล้ว ยืนยันว่าปันผลที่พบว่าอาจซ้ำเป็นคนละรายการ
+          </label>
+        )}
         {/* Sticky Modal Footer Action Bar (Always reachable on mobile & desktop) */}
         {(hasExtracted || tab !== 'photos' || uploadedFiles.length > 0) && (
           <div className="shrink-0 border-t border-white/[0.08] bg-[#12151C]/95 backdrop-blur-md px-4 sm:px-6 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">

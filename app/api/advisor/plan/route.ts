@@ -1,3 +1,4 @@
+import { invalidateUserPortfolioCache } from '@/lib/analytics/holdings'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { auth } from '@/auth'
@@ -78,7 +79,9 @@ export async function PUT(req: NextRequest) {
   const input = updateSchema.safeParse(await req.json().catch(() => null))
   if (!input.success) return NextResponse.json({ error: input.error.issues[0]?.message }, { status: 400 })
   try {
-    return NextResponse.json({ policy: await saveAdvisorPolicy(userId, input.data.config, input.data.expectedVersion) })
+    const policy = await saveAdvisorPolicy(userId, input.data.config, input.data.expectedVersion)
+    invalidateUserPortfolioCache(userId)
+    return NextResponse.json({ policy })
   } catch (error) {
     return failed(error)
   }

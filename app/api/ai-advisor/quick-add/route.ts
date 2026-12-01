@@ -74,7 +74,7 @@ export async function POST(req: NextRequest) {
    - totalAmount: มูลค่ารวมสุทธิของธุรกรรม
      * กรณีซื้อ (BUY): (quantity * pricePerUnit) + fee
      * กรณีขาย (SELL): (quantity * pricePerUnit) - fee - taxWithheld
-     * กรณีเงินปันผล (DIVIDEND): (quantity * pricePerUnit) - fee - taxWithheld
+     * เงินปันผลใช้วันที่เงินเข้าจริง ถ้าทราบเพียงยอดสุทธิ ใส่ totalAmount ตามข้อความและไม่เดาจำนวนหุ้นหรือยอดต่อหุ้น เก็บ dividendGrossAmount และ brokerReference เมื่อระบุไว้ตรง ๆ
      * กรณีค่าธรรมเนียม (FEE): fee
 7. การจับคู่บัญชี (matchedAccountId):
    - คืนเฉพาะชื่อบัญชีจริงที่พบในข้อมูล ถ้าไม่ระบุให้คืน null

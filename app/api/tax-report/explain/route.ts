@@ -21,6 +21,7 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url)
   const year = Number(searchParams.get('year') || new Date().getFullYear())
   const repatriated = searchParams.get('repatriated') === 'true'
+  const incompleteSales = Number(searchParams.get('incompleteSales') ?? 0)
   if (!Number.isInteger(year) || year < 1900 || year > 9999) {
     return NextResponse.json({ error: 'Invalid tax year' }, { status: 400 })
   }
@@ -30,7 +31,8 @@ export async function GET(req: NextRequest) {
       where: {
         userId: session.user.id,
         logType: 'tax_explain',
-        prompt: { contains: taxReportContextTag(year, repatriated) },
+        AND: [{ prompt: { contains: taxReportContextTag(year, repatriated) } },
+          { prompt: { contains: `[dividend-ledger:v1:fifo-confirmed:${incompleteSales}]` } }],
       },
       orderBy: { createdAt: 'desc' },
       select: { response: true, modelUsed: true, createdAt: true },
@@ -56,12 +58,15 @@ export async function POST(req: NextRequest) {
     const {
       year,
       usdThbRate,
+      fxSource,
+      incompleteSales = 0,
+      netOnlyDividends = 0,
       dividends,
       thaiSetCapitalGains,
       foreignAndCryptoGains,
       repatriated = false,
     } = await req.json()
-    if (!Number.isInteger(year) || year < 1900 || year > 9999 || typeof repatriated !== 'boolean') {
+    if (!Number.isInteger(year) || year < 1900 || year > 9999 || typeof repatriated !== 'boolean' || !Number.isSafeInteger(incompleteSales) || incompleteSales < 0 || !Number.isSafeInteger(netOnlyDividends) || netOnlyDividends < 0) {
       return NextResponse.json({ error: 'Invalid tax context' }, { status: 400 })
     }
 
@@ -99,6 +104,8 @@ export async function POST(req: NextRequest) {
     const prompt = `
 [ปีภาษี: ${year}]
 ${taxReportContextTag(year, repatriated)}
+[dividend-ledger:v1:fifo-confirmed:${incompleteSales}]
+รายการขายที่ขาดต้นทุน ${incompleteSales} รายการถูกแยกจากยอดกำไร ให้แจ้งผู้ใช้ตรวจต้นทุนเมื่อมีรายการค้าง และอย่าคาดเดากำไรจากรายการเหล่านี้
 คุณเป็นผู้เชี่ยวชาญด้านภาษีการลงทุนสำหรับบุคคลธรรมดาในประเทศไทย ที่มีความเข้าใจลึกซึ้งในกฎภาษีการลงทุนต่างประเทศ
 กรุณาวิเคราะห์และอธิบายสรุปรายงานภาษีปี ${year} ของผู้ลงทุนเป็นภาษาไทยที่เข้าใจง่าย
 
@@ -117,7 +124,10 @@ ${taxReportContextTag(year, repatriated)}
    - ${assessment.detail}
    - ระบบไม่มีข้อมูลวันอยู่ไทย ยอดเงินได้ที่นำเข้าจริง หรือเอกสารเครดิตภาษี ห้ามสรุปยอดภาษีหรือหน้าที่ต้องยื่นเด็ดขาดจากสถานะนี้
 
-=== ข้อมูลปี ${year} (${fx > 0 ? `อัตราอ้างอิง 1 USD = ${fx.toFixed(2)} THB ไม่ใช่อัตรา ณ วันนำเข้า` : 'ไม่พบอัตราแลกเปลี่ยนอ้างอิง'}) ===
+เงินปันผล ${netOnlyDividends} รายการมีเฉพาะยอดสุทธิ ห้ามอนุมานยอดก่อนหักหรือภาษีให้กับรายการดังกล่าว
+
+=== ข้อมูลปี ${year} (${fx > 0 ? `อัตราเทียบยอด 1 USD = ${fx.toFixed(2)} THB${fxSource === 'estimate' ? ' (ค่าประมาณจากระบบ)' : ''}` : 'ไม่พบอัตราแลกเปลี่ยนอ้างอิง'}) ===
+ยอดแปลงจาก USD ใช้อัตราเดียวทั้งรายงานและเป็นค่าประมาณ ให้แยกจากยอดตามธุรกรรมและอัตราตามหลักฐานนำเงินเข้า
 
 ${unifiedCtx ? formatUnifiedContextPrompt(unifiedCtx, { excludeSurface: 'tax', compact: true }) : ''}
 

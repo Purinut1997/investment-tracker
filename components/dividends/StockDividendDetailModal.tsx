@@ -29,9 +29,9 @@ interface StockDividendDetailModalProps {
     avgCost: number
     currentValue: number
     estimatedNextPayout: number
-    estimatedNextPayoutBase: number
+    estimatedNextPayoutBase: number | null
     annualEstimatedIncome: number
-    annualEstimatedIncomeBase: number
+    annualEstimatedIncomeBase: number | null
     yieldOnCostPercent: number
   } | null
   baseCurrency?: string
@@ -207,24 +207,24 @@ export function StockDividendDetailModal({
                       <TrendingDown className="w-4 h-4 text-amber-400" />
                       <span>สถิติราคาในวันขึ้น XD</span>
                     </span>
-                    <span className="text-[10px] text-slate-400">ย้อนหลัง 5 ปี</span>
+                    <span className="text-[10px] text-slate-400">{xdDropAnalysis.sampleCount ? `${xdDropAnalysis.sampleCount} ตัวอย่าง` : 'ข้อมูลไม่เพียงพอ'}</span>
                   </div>
                   <div className="flex items-baseline gap-2">
                     <span className="text-xl font-extrabold text-amber-300 font-mono">
-                      {xdDropAnalysis.avgDropPercent}%
+                      {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.avgDropPercent}%` : '—'}
                     </span>
                     <span className="text-[11px] text-slate-400">ราคาเปิดร่วงเฉลี่ย</span>
                   </div>
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span>ระยะเวลาฟื้นตัวเฉลี่ย:</span>
                     <span className="font-mono font-bold text-white">
-                      {xdDropAnalysis.avgRecoveryDays} วัน
+                      {xdDropAnalysis.recoveryRatePercent > 0 ? `${xdDropAnalysis.avgRecoveryDays} วัน` : '—'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-white/[0.06]">
                     <span>โอกาสฟื้นตัวสำเร็จ:</span>
                     <span className="font-bold text-emerald-400">
-                      {xdDropAnalysis.recoveryRatePercent}%
+                      {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.recoveryRatePercent}%` : '—'}
                     </span>
                   </div>
                 </div>
@@ -311,7 +311,7 @@ export function StockDividendDetailModal({
                 <div className="p-3.5 rounded-xl bg-[#151926] border border-white/[0.06] text-center">
                   <div className="text-[11px] text-slate-400">ราคาเปิดร่วงเฉลี่ย (XD Open)</div>
                   <div className="text-lg font-bold text-amber-300 font-mono mt-1">
-                    {xdDropAnalysis.avgDropPercent}%
+                    {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.avgDropPercent}%` : '—'}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">ในเช้าวันขึ้นเครื่องหมาย XD</div>
                 </div>
@@ -319,7 +319,7 @@ export function StockDividendDetailModal({
                 <div className="p-3.5 rounded-xl bg-[#151926] border border-white/[0.06] text-center">
                   <div className="text-[11px] text-slate-400">สัดส่วนร่วงต่อปันผล</div>
                   <div className="text-lg font-bold text-indigo-300 font-mono mt-1">
-                    {xdDropAnalysis.dropToDividendRatio}%
+                    {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.dropToDividendRatio}%` : '—'}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">ของเงินปันผลที่จ่ายจริง</div>
                 </div>
@@ -327,7 +327,7 @@ export function StockDividendDetailModal({
                 <div className="p-3.5 rounded-xl bg-[#151926] border border-white/[0.06] text-center">
                   <div className="text-[11px] text-slate-400">ระยะเวลาฟื้นตัวเฉลี่ย</div>
                   <div className="text-lg font-bold text-emerald-400 font-mono mt-1">
-                    {xdDropAnalysis.avgRecoveryDays} วัน
+                    {xdDropAnalysis.recoveryRatePercent > 0 ? `${xdDropAnalysis.avgRecoveryDays} วัน` : '—'}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">กลับสู่ราคาก่อนขึ้น XD</div>
                 </div>
@@ -335,7 +335,7 @@ export function StockDividendDetailModal({
                 <div className="p-3.5 rounded-xl bg-[#151926] border border-white/[0.06] text-center">
                   <div className="text-[11px] text-slate-400">อัตราฟื้นตัวสำเร็จ</div>
                   <div className="text-lg font-bold text-emerald-300 font-mono mt-1">
-                    {xdDropAnalysis.recoveryRatePercent}%
+                    {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.recoveryRatePercent}%` : '—'}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">ภายในกรอบเวลา 30-45 วัน</div>
                 </div>

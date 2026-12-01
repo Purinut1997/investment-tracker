@@ -3,6 +3,7 @@
 import React, { useState, useMemo } from 'react'
 import useSWR, { mutate as globalMutate } from 'swr'
 import Link from 'next/link'
+import { PortfolioValuationNotice } from '@/components/PortfolioValuationNotice'
 import { AppShell } from '@/components/AppShell'
 import { PageHeader } from '@/components/PageHeader'
 import { StockLogo } from '@/components/StockLogo'
@@ -77,6 +78,10 @@ export default function AssetPerformancePage() {
     '/api/portfolio/performance-summary',
     { refreshInterval: 60000 }
   )
+
+  const baseCurrency = summary?.baseCurrency ?? 'THB'
+  const baseSymbol = new Intl.NumberFormat('en-US', { style: 'currency', currency: baseCurrency })
+    .formatToParts(0).find(part => part.type === 'currency')?.value ?? baseCurrency
 
   const handleRefresh = async () => {
     if (refreshing) return
@@ -243,6 +248,8 @@ export default function AssetPerformancePage() {
           }
         />
 
+        <PortfolioValuationNotice issues={summary?.valuationIssues} />
+
         {/* ── TOP KPI SUMMARY CARDS ─────────────────────────────────── */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Card 1: Total Net P&L */}
@@ -253,7 +260,7 @@ export default function AssetPerformancePage() {
                 <span className="text-[11px] font-bold tracking-wider uppercase text-slate-400">
                   กำไรสุทธิรวมตลอดชีพ
                 </span>
-                <p className="text-xs text-slate-400 mt-0.5">Total Net Return (THB)</p>
+                <p className="text-xs text-slate-400 mt-0.5">Total Net Return ({baseCurrency})</p>
               </div>
               <span
                 className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold ${
@@ -276,7 +283,7 @@ export default function AssetPerformancePage() {
                   isTotalNetProfit ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                {isTotalNetProfit ? '+' : ''}฿
+                {isTotalNetProfit ? '+' : ''}{baseSymbol}
                 <CountUp
                   end={Math.abs(totalNet)}
                   duration={1}
@@ -292,7 +299,7 @@ export default function AssetPerformancePage() {
             <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
               <span>เงินปันผลสะสม</span>
               <span className="font-mono font-semibold text-emerald-400">
-                +฿{(summary?.totalDividendsBase ?? 0).toLocaleString('en-US', {
+                +{baseSymbol}{(summary?.totalDividendsBase ?? 0).toLocaleString('en-US', {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
@@ -326,7 +333,7 @@ export default function AssetPerformancePage() {
                   isRealizedProfit ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                {isRealizedProfit ? '+' : ''}฿
+                {isRealizedProfit ? '+' : ''}{baseSymbol}
                 <CountUp
                   end={Math.abs(totalRealized)}
                   duration={1}
@@ -373,7 +380,7 @@ export default function AssetPerformancePage() {
                   isUnrealizedProfit ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                {isUnrealizedProfit ? '+' : ''}฿
+                {isUnrealizedProfit ? '+' : ''}{baseSymbol}
                 <CountUp
                   end={Math.abs(totalUnrealized)}
                   duration={1}
@@ -389,7 +396,7 @@ export default function AssetPerformancePage() {
             <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
               <span>มูลค่าพอร์ตปัจจุบัน</span>
               <span className="font-mono font-semibold text-white">
-                ฿{(summary?.totalCurrentValueBase ?? 0).toLocaleString('en-US', {
+                {baseSymbol}{(summary?.totalCurrentValueBase ?? 0).toLocaleString('en-US', {
                   minimumFractionDigits: 0,
                   maximumFractionDigits: 0,
                 })}
@@ -436,7 +443,7 @@ export default function AssetPerformancePage() {
             <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
               <span>ทำกำไรสูงสุด</span>
               <span className="font-mono font-semibold text-emerald-400">
-                {summary?.topWinner ? `${summary.topWinner.ticker} (+฿${Math.round(summary.topWinner.netPnLBase).toLocaleString()})` : '—'}
+                {summary?.topWinner ? `${summary.topWinner.ticker} (+${baseSymbol}${Math.round(summary.topWinner.netPnLBase).toLocaleString()})` : '—'}
               </span>
             </div>
           </div>
@@ -458,10 +465,10 @@ export default function AssetPerformancePage() {
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
                   {chartScope === 'HOLDING'
-                    ? 'แสดงผลตอบแทนสุทธิ (บาท) ของหุ้นที่มีอยู่ในพอร์ตปัจจุบันทั้งหมด'
+                    ? 'แสดงผลตอบแทนสุทธิในสกุลหลัก ของหุ้นที่มีอยู่ในพอร์ตปัจจุบันทั้งหมด'
                     : chartScope === 'TOP10'
-                    ? 'แสดงผลตอบแทนสุทธิ (บาท) ของ 10 สินทรัพย์ที่มีอิทธิพลต่อพอร์ตสูงสุด'
-                    : 'แสดงผลตอบแทนสุทธิ (บาท) ครบทุกสินทรัพย์ที่มีในระบบ (ทั้งที่กำลังถือและปิดสถานะแล้ว)'}
+                    ? 'แสดงผลตอบแทนสุทธิในสกุลหลัก ของ 10 สินทรัพย์ที่มีอิทธิพลต่อพอร์ตสูงสุด'
+                    : 'แสดงผลตอบแทนสุทธิในสกุลหลัก ครบทุกสินทรัพย์ที่มีในระบบ (ทั้งที่กำลังถือและปิดสถานะแล้ว)'}
                 </p>
               </div>
 
@@ -551,7 +558,7 @@ export default function AssetPerformancePage() {
                     <YAxis
                       stroke="#94a3b8"
                       tick={{ fontSize: 11, fill: '#64748b' }}
-                      tickFormatter={(v) => `฿${Number(v).toLocaleString()}`}
+                      tickFormatter={(v) => `${baseSymbol}${Number(v).toLocaleString()}`}
                       tickLine={false}
                       axisLine={false}
                     />
@@ -591,7 +598,7 @@ export default function AssetPerformancePage() {
                                   d.realized >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
-                                {d.realized >= 0 ? '+' : ''}฿{d.realized.toLocaleString()}
+                                {d.realized >= 0 ? '+' : ''}{baseSymbol}{d.realized.toLocaleString()}
                               </span>
                             </div>
                             <div className="flex items-center justify-between text-slate-300">
@@ -601,14 +608,14 @@ export default function AssetPerformancePage() {
                                   d.unrealized >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
-                                {d.unrealized >= 0 ? '+' : ''}฿{d.unrealized.toLocaleString()}
+                                {d.unrealized >= 0 ? '+' : ''}{baseSymbol}{d.unrealized.toLocaleString()}
                               </span>
                             </div>
                             {d.dividends > 0 && (
                               <div className="flex items-center justify-between text-slate-300">
                                 <span>เงินปันผลสะสม:</span>
                                 <span className="font-mono font-semibold text-emerald-400">
-                                  +฿{d.dividends.toLocaleString()}
+                                  +{baseSymbol}{d.dividends.toLocaleString()}
                                 </span>
                               </div>
                             )}
@@ -619,7 +626,7 @@ export default function AssetPerformancePage() {
                                   d.totalNet >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
-                                {d.totalNet >= 0 ? '+' : ''}฿{d.totalNet.toLocaleString()}
+                                {d.totalNet >= 0 ? '+' : ''}{baseSymbol}{d.totalNet.toLocaleString()}
                               </span>
                             </div>
                           </div>
@@ -980,7 +987,7 @@ export default function AssetPerformancePage() {
                                   : 'text-rose-400'
                               }`}
                             >
-                              {isNetProfit ? '+' : ''}฿
+                              {isNetProfit ? '+' : ''}{baseSymbol}
                               {Number(item.totalNetPnLBase).toLocaleString(
                                 'en-US',
                                 { minimumFractionDigits: 2, maximumFractionDigits: 2 }
@@ -1041,7 +1048,7 @@ export default function AssetPerformancePage() {
                                       เจาะลึกข้อมูลสินทรัพย์: {item.ticker} ({item.assetName})
                                     </span>
                                     <span className="text-xs text-slate-400 font-mono">
-                                      ต้นทุนรวมทั้งหมด: ฿{Number(item.totalInvestedCapitalBase).toLocaleString()}
+                                      ต้นทุนรวมทั้งหมด: {baseSymbol}{Number(item.totalInvestedCapitalBase).toLocaleString()}
                                     </span>
                                   </div>
                                   <button

@@ -17,7 +17,7 @@ import {
   DollarSign,
   HelpCircle,
 } from 'lucide-react'
-import type { TaxReportSummary } from '@/lib/analytics/tax-fifo'
+import { formatTaxFxReference, type TaxReportSummary } from '@/lib/analytics/tax-fifo'
 import { foreignIncomeAssessment } from '@/lib/analytics/foreign-income-tax'
 import { exportTaxReportToExcel } from '@/lib/export/tax-excel-export'
 
@@ -158,7 +158,7 @@ export function TaxExportModal({
                 <span>สรุปตัวเลขที่จะบรรจุในรายงาน (Pre-Export Overview)</span>
               </span>
               <span className="text-[11px] font-mono text-slate-400">
-                1 USD = ฿{usdThbRate.toFixed(2)} THB
+                1 USD = ฿{usdThbRate.toFixed(2)} THB · {formatTaxFxReference(report.fxReference)}
               </span>
             </div>
 

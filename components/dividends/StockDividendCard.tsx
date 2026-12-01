@@ -22,9 +22,9 @@ interface StockDividendCardProps {
     avgCost: number
     currentValue: number
     estimatedNextPayout: number
-    estimatedNextPayoutBase: number
+    estimatedNextPayoutBase: number | null
     annualEstimatedIncome: number
-    annualEstimatedIncomeBase: number
+    annualEstimatedIncomeBase: number | null
     yieldOnCostPercent: number
   } | null
   baseCurrency?: string
@@ -157,10 +157,10 @@ export function StockDividendCard({
               <TrendingDown className="w-3 h-3 text-amber-400" />
             </div>
             <div className="text-sm font-bold text-amber-300 font-mono">
-              {xdDropAnalysis.avgDropPercent}%
+              {xdDropAnalysis.sampleCount > 0 ? `${xdDropAnalysis.avgDropPercent}%` : 'ข้อมูลไม่เพียงพอ'}
             </div>
             <div className="text-[10px] text-slate-400">
-              ฟื้นตัว: <span className="text-white font-mono font-bold">{xdDropAnalysis.avgRecoveryDays} วัน</span>
+              ฟื้นตัว: <span className="text-white font-mono font-bold">{xdDropAnalysis.recoveryRatePercent > 0 ? `${xdDropAnalysis.avgRecoveryDays} วัน` : '—'}</span>
             </div>
           </div>
 

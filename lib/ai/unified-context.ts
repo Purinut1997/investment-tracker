@@ -11,7 +11,10 @@ import { prisma } from '../prisma'
 import { calculateUserHoldings, type PortfolioHoldingsResult } from '../analytics/holdings'
 import { analyzePortfolioRisks } from '../analytics/risk-sentinel'
 import { valueCashAccounts } from '../market-data/frankfurter'
+import { advisorDate } from './advisor-date'
+import { dailyBriefPortfolioKey, dailyBriefSnapshotKey, dailyBriefTag } from './daily-brief-freshness'
 import { parseUserInvestmentMemory, type UserInvestmentMemory } from './outcome-evaluator'
+import { isRiskBriefingAlert, matchesRiskBriefingAlert, riskBriefingContextTag, riskBriefingPresetFields } from './risk-briefing-context'
 
 export type AiSurface =
   | 'tactical'
@@ -348,8 +351,8 @@ async function loadUnifiedPortfolioContext(
     findFirst: (args: {
       where: { userId: string }
       orderBy: Array<{ reportDate?: 'desc'; revision?: 'desc' }>
-      select: { reportDate: true; text: true }
-    }) => Promise<{ reportDate: string; text: string } | null>
+      select: { reportDate: true; text: true; snapshot: true }
+    }) => Promise<{ reportDate: string; text: string; snapshot: unknown } | null>
   }
   const advisorReportClient = (prisma as unknown as { advisorReport?: AdvisorReportDelegate }).advisorReport
 
@@ -370,26 +373,21 @@ async function loadUnifiedPortfolioContext(
       .findFirst({
         where: { userId },
         orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
-        select: {
-          presetName: true,
-          targetAmount: true,
-          monthlyContribution: true,
-          riskProfile: true,
-        },
+        select: riskBriefingPresetFields,
       })
       .catch(() => null),
     prisma.allocationAlert
       .findFirst({
         where: { userId, acknowledged: false },
         orderBy: { createdAt: 'desc' },
-        select: { createdAt: true, aiSummaryText: true },
+        select: { createdAt: true, aiSummaryText: true, deviationDetail: true },
       })
       .catch(() => null),
     (advisorReportClient
       ? advisorReportClient.findFirst({
           where: { userId },
           orderBy: [{ reportDate: 'desc' }, { revision: 'desc' }],
-          select: { reportDate: true, text: true },
+          select: { reportDate: true, text: true, snapshot: true },
         })
       : Promise.resolve(null)
     ).catch(() => null),
@@ -434,6 +432,10 @@ async function loadUnifiedPortfolioContext(
   const memory = parseUserInvestmentMemory(userSettings?.defaultRiskProfile)
   const limit = await getPositionLimit(userId, memory.maxSinglePositionPercent)
   const valuationIssues = [...new Set([...(holdingsResult.valuationIssues ?? []), ...cashValuation.valuationIssues])]
+  const briefingContextTag = await riskBriefingContextTag({
+    baseCurrency, holdings: holdingsResult.holdings, totalCash: cashValuation.totalCash,
+    valuationIssues, memory, limit, preset: defaultPreset,
+  })
   const { portfolio, riskSnapshot } = buildPortfolioSummary(
     holdingsResult,
     cashValuation.totalCash,
@@ -449,7 +451,13 @@ async function loadUnifiedPortfolioContext(
     headline: string
     topPicks: Array<{ ticker: string; role: string }>
   } | null = null
-  let dailyBrief: { date: string; summary: string } | null = latestAdvisorReport
+  const today = advisorDate()
+  const todayLegacyTag = `วันที่ ${today}:`
+  const hasTodayBrief = latestAdvisorReport?.reportDate === today || recentLogs.some(log =>
+    log.prompt.includes('[daily-brief:v2]') && log.prompt.includes(todayLegacyTag))
+  const nowPortfolioKey = hasTodayBrief ? await dailyBriefPortfolioKey(userId).catch(() => null) : null
+  let dailyBrief: { date: string; summary: string } | null = nowPortfolioKey && latestAdvisorReport?.reportDate === today &&
+    dailyBriefSnapshotKey(latestAdvisorReport.snapshot) === nowPortfolioKey
     ? {
         date: latestAdvisorReport.reportDate,
         summary: extractMarkdownHeadline(latestAdvisorReport.text, 170),
@@ -460,12 +468,13 @@ async function loadUnifiedPortfolioContext(
   for (const log of recentLogs) {
     if (!tactical && log.prompt.includes('[AI Tactical Regime & Portfolio Advisor]')) {
       tactical = extractTacticalContinuity(log.response, log.createdAt)
-    } else if (!radar && log.prompt.includes('[AI Risk Sentinel]')) {
+    } else if (!radar && log.prompt.includes('[AI Risk Sentinel]') && log.prompt.includes(briefingContextTag)) {
       const summary = extractMarkdownHeadline(log.response, 170)
       if (summary) radar = { date: formatShortDateBangkok(log.createdAt), summary }
     } else if (!regimeAlpha && log.prompt.includes('[AI Regime Alpha Opportunities]')) {
       regimeAlpha = extractRegimeAlphaContinuity(log.response, log.createdAt)
-    } else if (!dailyBrief && log.prompt.includes('[daily-brief:v2]')) {
+    } else if (!dailyBrief && nowPortfolioKey && log.prompt.includes('[daily-brief:v2]') &&
+      log.prompt.includes(todayLegacyTag) && log.prompt.includes(dailyBriefTag(nowPortfolioKey))) {
       const summary = extractMarkdownHeadline(log.response, 170)
       if (summary) dailyBrief = { date: formatShortDateBangkok(log.createdAt), summary }
     } else if (!copilot && log.prompt === '[AI_COPILOT_THREAD]') {
@@ -490,7 +499,7 @@ async function loadUnifiedPortfolioContext(
   }
 
   const unacknowledgedAlert =
-    latestAlert && latestAlert.aiSummaryText
+    latestAlert?.aiSummaryText && (!isRiskBriefingAlert(latestAlert.deviationDetail) || matchesRiskBriefingAlert(latestAlert.deviationDetail, briefingContextTag))
       ? {
           date: formatShortDateBangkok(latestAlert.createdAt),
           summary: extractMarkdownHeadline(latestAlert.aiSummaryText, 150),

@@ -38,6 +38,7 @@ import {
   calculateThai965PricePerBaht,
   isGoldTicker,
   isThai965GoldTicker,
+  LEGACY_THAI_GOLD_PROVIDER,
 } from '../market-data/gold'
 
 const SYMBOL_HISTORY_TTL_MS = 30 * 60 * 1000 // 30 minutes
@@ -223,7 +224,6 @@ export async function fetchYahooDailySeries(
 export async function fetchDailyUsdThbRates(
   startDateStr: string,
   endDateStr: string,
-  fallbackRate: number,
   forceRefresh = false
 ): Promise<Map<string, number>> {
   const cacheKey = `${startDateStr}_${endDateStr}`
@@ -285,10 +285,6 @@ export async function fetchDailyUsdThbRates(
     } catch {
       // Ignore network fallback failure
     }
-  }
-
-  if (fallbackRate > 10 && fallbackRate < 100) {
-    merged.set(endDateStr, fallbackRate)
   }
 
   if (merged.size > 0) {
@@ -409,7 +405,7 @@ function computePnLBreakdown(params: {
         fees += (fee + tax) * fx
         if (price > 0) lastPriceNative = price
       } else if (type === 'DIVIDEND') {
-        dividends += Math.max(0, (totalAmt > 0 ? totalAmt : qty * price - tax) * fx)
+        dividends += Math.max(0, totalAmt * fx)
       } else if (type === 'FEE') {
         fees += Math.abs((totalAmt > 0 ? totalAmt : fee || qty * price) * fx)
       }
@@ -610,7 +606,7 @@ export async function calculatePortfolioAnalytics(
 
     // Fetch FX, Benchmark, and DB PriceHistory in parallel
     const [dailyUsdThb, benchmarkDailyPrices, dbPriceRows] = await Promise.all([
-      fetchDailyUsdThbRates(fetchStartStr, todayStr, usdThbRate, forceRefresh),
+      fetchDailyUsdThbRates(fetchStartStr, todayStr, forceRefresh),
       fetchYahooDailySeries(benchMeta.yahooSymbol, startMs, endMs, forceRefresh, {
         skipSplitUnadjust: true,
       }),
@@ -619,6 +615,7 @@ export async function calculatePortfolioAnalytics(
             where: {
               assetId: { in: distinctAssetIds },
               closePrice: { gt: 0 },
+              sourceProvider: { not: LEGACY_THAI_GOLD_PROVIDER },
             },
             orderBy: { priceDate: 'asc' },
             select: { assetId: true, priceDate: true, closePrice: true },
@@ -668,12 +665,17 @@ export async function calculatePortfolioAnalytics(
               if (!fx) {
                 for (let k = sortedFxKeys.length - 1; k >= 0; k--) {
                   if (sortedFxKeys[k] <= d) {
-                    fx = dailyUsdThb.get(sortedFxKeys[k])
+                    if (sortedFxKeys[k] >= addUtcDays(d, -4)) fx = dailyUsdThb.get(sortedFxKeys[k])
                     break
                   }
                 }
               }
-              const price965 = calculateThai965PricePerBaht(close, fx || usdThbRate)
+              if (!fx) {
+                const issue = `${asset.ticker} ขาดอัตรา USD/THB สำหรับคำนวณราคาตลาดย้อนหลังบางวัน`
+                if (!valuationIssues.includes(issue)) valuationIssues.push(issue)
+                continue
+              }
+              const price965 = calculateThai965PricePerBaht(close, fx)
               if (price965 > 0) targetMap.set(d, price965)
             } else {
               targetMap.set(d, close)

@@ -1,5 +1,5 @@
 import { LedgerRequestError, withLedgerRequest } from '@/lib/analytics/ledger-request'
-import { reconcileLedgerCash } from '@/lib/analytics/transaction-ledger'
+import { cashAdjustment, reconcileLedgerCash } from '@/lib/analytics/transaction-ledger'
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
@@ -98,6 +98,11 @@ const AdjustSchema = z.object({
   accruedInterest: z.number().optional(),
   interestDays: z.number().nullable().optional(),
   note: z.string().optional(),
+}).refine(({ action, amount }) => {
+  return (action !== 'deposit' && action !== 'withdraw') || (amount !== undefined && amount > 0)
+}, {
+  path: ['amount'],
+  message: 'จำนวนเงินฝากหรือถอนต้องมากกว่า 0',
 })
 
 export async function POST(req: NextRequest) {
@@ -150,28 +155,31 @@ export async function POST(req: NextRequest) {
       })
 
       // Record snapshot
-      const today = new Date()
-      today.setUTCHours(0, 0, 0, 0)
+      const recordedAt = new Date()
 
-      if (action === 'adjust' && amount !== undefined) await reconcileLedgerCash(tx, accountId)
+      const confirmsBalance = action === 'adjust' && amount !== undefined
+      const snapshotNote = confirmsBalance
+        ? (cashAdjustment + ' · ' + (note || 'ยืนยันยอด'))
+        : `ปรับยอดเงินสด (${action})${note ? ' · ' + note : ''}`
+      if (confirmsBalance) await reconcileLedgerCash(tx, accountId)
       await tx.cashBalance.upsert({
         where: {
           accountId_balanceDate: {
             accountId,
-            balanceDate: today,
+            balanceDate: recordedAt,
           },
         },
         update: {
           cashAmount: newBalance,
           accruedInterest: accruedInterest ?? Number(account.accruedInterest || 0),
-          note: note || `ปรับยอดเงินสด (${action})`,
+          note: snapshotNote,
         },
         create: {
           accountId,
-          balanceDate: today,
+          balanceDate: recordedAt,
           cashAmount: newBalance,
           accruedInterest: accruedInterest ?? Number(account.accruedInterest || 0),
-          note: note || `ปรับยอดเงินสด (${action})`,
+          note: snapshotNote,
         },
       })
       return updated
