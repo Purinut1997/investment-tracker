@@ -1,9 +1,12 @@
 import { getPositionLimit, positionWeight } from '@/lib/ai/portfolio-position-limit'
 import { parseUserInvestmentMemory } from '@/lib/ai/outcome-evaluator'
+import { dailyBriefPortfolioKey } from '@/lib/ai/daily-brief-freshness'
 import { readAdvisorBrief } from '@/lib/ai/advisor-daily'
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
+import { Prisma } from '@prisma/client'
+import { z } from 'zod'
 import { calculateUserHoldings } from '@/lib/analytics/holdings'
 import { fetchSingleTickerTechnicalSignal, TechnicalSignal } from '@/lib/market-data/technical-signals'
 import { yahooFinanceProvider } from '@/lib/market-data/yahoo'
@@ -74,7 +77,11 @@ export async function GET(req: NextRequest) {
   const forceRefresh = searchParams.get('refresh') === 'true'
 
   try {
-    const userSettings = await prisma.userSettings.findUnique({ where: { userId } })
+    const isToday = queryDate === getTodayBangkokDateString()
+    const [userSettings, portfolioKey] = await Promise.all([
+      prisma.userSettings.findUnique({ where: { userId } }),
+      isToday ? dailyBriefPortfolioKey(userId) : Promise.resolve(null),
+    ])
     const baseCurrency = userSettings?.baseCurrency ?? 'THB'
     const limit = await getPositionLimit(userId, parseUserInvestmentMemory(userSettings?.defaultRiskProfile).maxSinglePositionPercent)
     const { percent: positionCap, basis: positionCapBasis } = limit
@@ -526,7 +533,7 @@ export async function GET(req: NextRequest) {
     const targetActions: DailyPlanTargetAction[] =
       (existingPlan?.targetActions as unknown as DailyPlanTargetAction[]) || []
 
-    const dailyBrief = await readAdvisorBrief(userId, queryDate)
+    const dailyBrief = await readAdvisorBrief(userId, queryDate, portfolioKey)
 
     const macroObservation = (result: typeof dxyRes) => {
       const quote = result.status === 'fulfilled' ? result.value : null
@@ -537,7 +544,8 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       planDate: queryDate,
-      isToday: queryDate === getTodayBangkokDateString(),
+      isToday,
+      portfolioKey,
       baseCurrency,
       totalPortfolioValue: holdingsResult.totalValueBase + totalCash,
       investedValue: holdingsResult.totalValueBase,
@@ -596,6 +604,7 @@ export async function GET(req: NextRequest) {
             updatedAt: dailyBrief.createdAt,
             asOf: dailyBrief.asOf,
             revision: dailyBrief.revision,
+            freshness: dailyBrief.freshness,
           }
         : null,
       lastUpdated: new Date().toISOString(),
@@ -609,51 +618,50 @@ export async function GET(req: NextRequest) {
   }
 }
 
-export async function POST(req: NextRequest) {
-  const session = await auth()
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+const planUpdateSchema = z.object({
+  planDate: z.iso.date().optional(),
+  expectedUpdatedAt: z.iso.datetime({ offset: true }).nullable().optional(),
+  marketBias: z.enum(['BULLISH', 'BEARISH', 'NEUTRAL', 'VOLATILE']).optional(),
+  notes: z.string().optional(),
+  checklist: z.array(z.object({
+    id: z.string(), text: z.string(), done: z.boolean(),
+    category: z.enum(['routine', 'action', 'review']).optional(),
+  })).optional(),
+  targetActions: z.array(z.object({
+    id: z.string(), ticker: z.string(), action: z.enum(['BUY', 'SELL', 'HOLD', 'WATCH']),
+    targetPrice: z.number().optional(), note: z.string().optional(),
+    status: z.enum(['PENDING', 'EXECUTED', 'CANCELLED']),
+  })).optional(),
+})
 
-  const userId = session.user.id
+export async function POST(req: NextRequest) {
+  const userId = (await auth())?.user?.id
+  if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+
+  const parsed = planUpdateSchema.safeParse(await req.json().catch(() => null))
+  if (!parsed.success) return NextResponse.json({ error: 'ข้อมูลแผนไม่ถูกต้อง' }, { status: 400 })
+
+  const { planDate = getTodayBangkokDateString(), expectedUpdatedAt, ...changes } = parsed.data
+  const conflict = () => NextResponse.json({
+    error: 'แผนถูกแก้ไขหลังจากเปิดหน้านี้ กรุณาโหลดแผนล่าสุดแล้วตรวจรายการก่อนบันทึก',
+  }, { status: 409 })
 
   try {
-    const body = await req.json()
-    const planDate = body.planDate || getTodayBangkokDateString()
-    const { marketBias, notes, checklist, targetActions } = body
-
-    const updated = await prisma.dailyPlan.upsert({
-      where: {
-        userId_planDate: {
-          userId,
-          planDate,
-        },
-      },
-      update: {
-        ...(marketBias !== undefined && { marketBias }),
-        ...(notes !== undefined && { notes }),
-        ...(checklist !== undefined && { checklist }),
-        ...(targetActions !== undefined && { targetActions }),
-      },
-      create: {
-        userId,
-        planDate,
-        marketBias: marketBias || 'NEUTRAL',
-        notes: notes || '',
-        checklist: checklist || DEFAULT_CHECKLIST,
-        targetActions: targetActions || [],
-      },
+    if (!expectedUpdatedAt) {
+      const plan = await prisma.dailyPlan.create({ data: {
+        userId, planDate, marketBias: 'NEUTRAL', notes: '', checklist: DEFAULT_CHECKLIST.map(item => ({ ...item })), targetActions: [], ...changes,
+      } })
+      return NextResponse.json({ success: true, plan })
+    }
+    const previousVersion = new Date(expectedUpdatedAt)
+    const [plan] = await prisma.dailyPlan.updateManyAndReturn({
+      where: { userId, planDate, updatedAt: previousVersion },
+      data: { ...changes, updatedAt: new Date(Math.max(Date.now(), +previousVersion + 1)) },
     })
-
-    return NextResponse.json({
-      success: true,
-      plan: updated,
-    })
-  } catch (error: any) {
+    return plan ? NextResponse.json({ success: true, plan }) : conflict()
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return conflict()
     console.error('[POST /api/daily-plan error]', error)
-    return NextResponse.json(
-      { error: error.message || 'Failed to save daily plan' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'บันทึกแผนไม่สำเร็จ' }, { status: 500 })
   }
 }

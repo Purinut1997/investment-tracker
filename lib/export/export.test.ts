@@ -8,6 +8,7 @@ import { exportTaxReportToExcel } from './tax-excel-export'
 import { exportTransactionsToExcel, TransactionExportItem } from './transactions-excel-export'
 import assert from 'assert'
 import fs from 'fs'
+import * as XLSX from 'xlsx-js-style'
 
 async function runExportTests() {
   console.log('🧪 Testing Excel Export Engine...\n')
@@ -42,9 +43,9 @@ async function runExportTests() {
       txnType: 'DIVIDEND',
       quantity: 10,
       pricePerUnit: 0.25,
-      fee: 0,
+      fee: 0.02,
       taxWithheld: 0.38,
-      totalAmount: 2.12,
+      totalAmount: 2.10,
       accountName: 'Dime! Wallet',
     },
     {
@@ -100,18 +101,43 @@ async function runExportTests() {
     },
   ]
 
-  const report = calculateTaxReportFIFO(sampleTxns, 2026, 36.0)
+  const report = {
+    ...calculateTaxReportFIFO([...sampleTxns, {
+      ...sampleTxns[0], id: 'tx-unmatched', assetId: 'incomplete-asset', ticker: 'MISSING',
+      txnDate: new Date('2026-10-01T10:00:00Z'), txnType: 'SELL', quantity: 3, pricePerUnit: 20, totalAmount: 60,
+    }, {
+      ...sampleTxns[1], id: 'net-only', ticker: 'NET-ONLY', assetId: 'net-only', dividendNetOnly: true,
+      fee: 0, taxWithheld: 0, totalAmount: 30, quantity: 0, pricePerUnit: 0,
+    }], 2026, 35.5),
+    fxReference: { source: 'estimate' as const, asOf: null },
+  }
 
   // 1. Test Tax Excel generation
   const taxFile = await exportTaxReportToExcel(report, {
     selectedYear: 2026,
-    usdThbRate: 36.0,
+    usdThbRate: report.usdThbRate,
     repatriated: true,
-    aiExplanation: 'คำแนะนำจาก AI: มีการรับรู้กำไรจากหุ้น AAPL ในปี 2569 จำนวน $393 ซึ่งแปลงเป็นเงินบาทได้ ฿14,148',
+    aiExplanation: 'กำไรจากหุ้น AAPL ในปี 2569 จำนวน $393 เทียบได้ประมาณ ฿13,951.50',
     userName: 'ทดสอบ ผู้ลงทุน',
   })
 
   assert.ok(fs.existsSync(taxFile), 'Tax Excel file should be created')
+  const workbook = XLSX.readFile(taxFile)
+  for (const sheetName of workbook.SheetNames.slice(0, 3)) {
+    assert.match(String(workbook.Sheets[sheetName].A2?.v), /35\.50 THB · ค่าประมาณจากระบบ/)
+  }
+  const dividendSheetName = workbook.SheetNames.find(name => name.includes('Dividends'))!
+  const dividendRows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[dividendSheetName], { header: 1 })
+  const documented = dividendRows.find(row => row[2] === 'AAPL')
+  assert.equal(documented?.[7], 2.5)
+  assert.equal(documented?.[9], 2.1)
+  assert.equal(documented?.[15], 0.02)
+  const netOnly = dividendRows.find(row => row[2] === 'NET-ONLY')
+  assert.ok(netOnly?.[7] == null || netOnly[7] === '')
+  assert.equal(netOnly?.[9], 30)
+  const incompleteSheet = workbook.Sheets['รายการที่ขาดต้นทุน']
+  assert.equal(incompleteSheet?.B4?.v, 'MISSING')
+  assert.equal(incompleteSheet?.E4?.v, 3)
   console.log(`✅ Generated Tax Report Excel: ${taxFile} (${fs.statSync(taxFile).size} bytes)`)
 
   // 2. Test Transactions Excel generation

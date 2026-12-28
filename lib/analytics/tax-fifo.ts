@@ -32,6 +32,8 @@ export interface TaxTxnInput {
   fee: number
   taxWithheld: number
   totalAmount: number
+  dividendGrossAmount?: number | null
+  dividendNetOnly?: boolean
   accountName?: string
 }
 
@@ -73,12 +75,47 @@ export interface DividendItem {
   taxWithheld: number  // in native currency
   amountTHB: number    // gross converted to THB
   taxWithheldTHB: number
+  netAmount: number
+  netAmountTHB: number
+  fee: number
+  feeTHB: number
+  netOnly: boolean
   taxRatePercent?: number
+}
+
+export interface TaxFxReference {
+  source: 'Frankfurter' | 'cache' | 'identity' | 'estimate'
+  asOf: string | null
+}
+
+export function formatTaxFxReference(reference?: TaxFxReference) {
+  if (reference?.source === 'estimate') return 'ค่าประมาณจากระบบ'
+  if (reference?.source === 'Frankfurter' && reference.asOf) {
+    return `Frankfurter · ${new Date(reference.asOf).toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' })}`
+  }
+  if (reference?.source === 'Frankfurter') return 'Frankfurter · ไม่ทราบวันที่อ้างอิง'
+  if (reference?.source === 'cache') return 'ข้อมูลที่บันทึกไว้ · ไม่ทราบวันที่อ้างอิง'
+  return 'ไม่ทราบแหล่งและวันที่อ้างอิง'
+}
+
+export interface IncompleteTaxSale {
+  id: string
+  sellDate: Date
+  ticker: string
+  accountName?: string
+  market: string
+  assetType: string
+  currency: string
+  quantity: number
+  unmatchedQuantity: number
+  sellProceeds: number
 }
 
 export interface TaxReportSummary {
   year: number
   usdThbRate: number  // exchange rate used for conversion
+  fxReference?: TaxFxReference
+  incompleteSales: IncompleteTaxSale[]
   dividends: {
     // Native currency totals (USD for US stocks, THB for Thai)
     totalDividendGrossUSD: number
@@ -87,6 +124,7 @@ export interface TaxReportSummary {
     totalDividendGrossTHB: number
     totalTaxWithheldTHB: number
     totalDividendNetTHB: number
+    netOnlyCount: number
     items: DividendItem[]
   }
   thaiSetCapitalGains: {
@@ -136,6 +174,7 @@ export function calculateTaxReportFIFO(
   const summary: TaxReportSummary = {
     year: taxYear,
     usdThbRate,
+    incompleteSales: [],
     dividends: {
       totalDividendGrossUSD: 0,
       totalTaxWithheldUSD: 0,
@@ -143,6 +182,7 @@ export function calculateTaxReportFIFO(
       totalDividendGrossTHB: 0,
       totalTaxWithheldTHB: 0,
       totalDividendNetTHB: 0,
+      netOnlyCount: 0,
       items: [],
     },
     thaiSetCapitalGains: {
@@ -211,7 +251,10 @@ export function calculateTaxReportFIFO(
         // totalAmount is the net after tax (what the user actually receives)
         const netAmount = Number(txn.totalAmount)
         const withheld = Number(txn.taxWithheld || 0)
-        const gross = netAmount + withheld  // reconstruct gross
+        const fee = Number(txn.fee || 0)
+        const netOnly = txn.dividendNetOnly === true
+        const gross = netOnly ? 0 : txn.dividendGrossAmount ?? (netAmount + withheld + fee)
+        if (netOnly) summary.dividends.netOnlyCount++
 
         const grossTHB = gross * fxRate
         const withheldTHB = withheld * fxRate
@@ -239,7 +282,12 @@ export function calculateTaxReportFIFO(
           taxWithheld: withheld,
           amountTHB: grossTHB,
           taxWithheldTHB: withheldTHB,
-          taxRatePercent: taxRate,
+          fee,
+          feeTHB: fee * fxRate,
+          netAmount,
+          netAmountTHB: netTHB,
+          netOnly,
+          taxRatePercent: netOnly ? undefined : taxRate,
         })
       }
     } else if (txn.txnType === 'SELL') {
@@ -267,6 +315,14 @@ export function calculateTaxReportFIFO(
       // Record trade if in the requested tax year
       if (year === taxYear) {
         const proceeds = txn.quantity * txn.pricePerUnit - (txn.fee || 0)
+        if (qtyToSell > 1e-9) {
+          summary.incompleteSales.push({
+            id: txn.id, sellDate: txnDate, ticker: txn.ticker, accountName: txn.accountName,
+            market: txn.market, assetType: txn.assetType, currency: isUSD ? 'USD' : 'THB',
+            quantity: txn.quantity, unmatchedQuantity: qtyToSell, sellProceeds: proceeds,
+          })
+          continue
+        }
         const realizedGain = proceeds - totalCostBasis
 
         const proceedsTHB = proceeds * fxRate

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { advisorDate } from '@/lib/ai/advisor-date'
 import { advisorFlags } from '@/lib/ai/advisor-rollout'
+import { dailyBriefPortfolioKey, dailyBriefTag } from '@/lib/ai/daily-brief-freshness'
 import { generateAdvisorBrief } from '@/lib/ai/advisor-daily'
 import { NextRequest, NextResponse } from 'next/server'
 import { auth } from '@/auth'
@@ -58,6 +59,12 @@ export async function POST(req: NextRequest) {
       })
     }
 
+    const currentKey = await dailyBriefPortfolioKey(userId)
+    const portfolioTag = dailyBriefTag(currentKey)
+    if (body.portfolioKey !== undefined && body.portfolioKey !== currentKey) {
+      return NextResponse.json({ error: 'ข้อมูลพอร์ตเปลี่ยนแล้ว กรุณาโหลดแผนล่าสุดก่อนสร้างสรุป' }, { status: 409 })
+    }
+
     // 1. Day-level caching check (Asia/Bangkok time) to prevent token waste and rapid re-generation
     if (!forceRefresh) {
       const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -72,7 +79,7 @@ export async function POST(req: NextRequest) {
         where: {
           userId,
           logType: 'advisor',
-          AND: [{ prompt: { contains: '[daily-brief:v2]' } }, { prompt: { contains: `วันที่ ${todayBangkok}:` } }],
+          AND: [{ prompt: { contains: '[daily-brief:v2]' } }, { prompt: { contains: `วันที่ ${todayBangkok}:` } }, { prompt: { contains: portfolioTag } }],
         },
         orderBy: { createdAt: 'desc' },
       })
@@ -149,6 +156,7 @@ export async function POST(req: NextRequest) {
 
     const prompt = `
 [daily-brief:v2]
+${body.portfolioKey === currentKey ? portfolioTag : ''}
 [AI Daily Investment Strategist — สรุปเช้าและแผนปฏิบัติการรายวัน]
 คุณคือ Senior Portfolio Strategist สรุปทิศทางตลาดและแผนปฏิบัติการลงทุนรายวัน วันที่ ${advisorDate()}:
 

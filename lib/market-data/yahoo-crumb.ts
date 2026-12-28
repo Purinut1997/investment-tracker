@@ -74,6 +74,69 @@ const quoteSummaryCache = new Map<string, { data: YahooQuoteSummaryData | null; 
 const inFlightSummaries = new Map<string, Promise<YahooQuoteSummaryData | null>>()
 const SUMMARY_CACHE_TTL = 30 * 60 * 1000 // 30 minutes in-memory cache
 
+const pickPositive = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null
+
+const pickFinite = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null
+
+export function parseYahooQuoteSummary(summary: any): YahooQuoteSummaryData {
+  const detail = summary?.summaryDetail || {}
+  const stats = summary?.defaultKeyStatistics || {}
+  const financial = summary?.financialData || {}
+
+  const pe = detail.trailingPE?.raw ?? stats.trailingPE?.raw ?? null
+  const forwardPe = detail.forwardPE?.raw ?? stats.forwardPE?.raw ?? null
+  const pb = stats.priceToBook?.raw ?? null
+  const evEbitda = stats.enterpriseToEbitda?.raw ?? null
+  const marketCap = detail.marketCap?.raw ?? stats.enterpriseValue?.raw ?? null
+
+  const dividendYieldRaw =
+    pickPositive(detail.dividendYield?.raw) ??
+    pickPositive(detail.yield?.raw) ??
+    pickPositive(detail.trailingAnnualDividendYield?.raw) ??
+    pickFinite(detail.dividendYield?.raw) ??
+    pickFinite(detail.yield?.raw) ??
+    pickFinite(detail.trailingAnnualDividendYield?.raw)
+
+  const payoutRatio = detail.payoutRatio?.raw ?? null
+
+  const revenue = financial.totalRevenue?.raw ?? null
+  const revenueGrowth = financial.revenueGrowth?.raw ?? null
+  const eps = stats.trailingEps?.raw ?? detail.trailingEps?.raw ?? null
+  const freeCashflow = financial.freeCashflow?.raw ?? financial.operatingCashflow?.raw ?? null
+
+  const roeRaw = financial.returnOnEquity?.raw ?? null
+  const roe =
+    roeRaw !== null && roeRaw !== undefined && Number.isFinite(Number(roeRaw))
+      ? Number((Number(roeRaw) * 100).toFixed(2))
+      : null
+
+  const deRaw = financial.debtToEquity?.raw ?? null
+  const debtToEquity =
+    deRaw !== null && deRaw !== undefined && Number.isFinite(Number(deRaw))
+      ? Number((Number(deRaw) / 100).toFixed(2))
+      : null
+
+  return {
+    pe: pe !== null && pe !== undefined ? Number(pe) : null,
+    forwardPe: forwardPe !== null && forwardPe !== undefined ? Number(forwardPe) : null,
+    pb: pb !== null && pb !== undefined ? Number(pb) : null,
+    evEbitda: evEbitda !== null && evEbitda !== undefined ? Number(evEbitda) : null,
+    marketCap: marketCap !== null && marketCap !== undefined ? Number(marketCap) : null,
+    dividendYield: dividendYieldRaw !== null ? dividendYieldRaw * 100 : null, // percentage
+    payoutRatio:
+      payoutRatio !== null && payoutRatio !== undefined ? Number(payoutRatio) * 100 : null, // percentage
+    revenue: revenue !== null && revenue !== undefined ? Number(revenue) : null,
+    revenueGrowth:
+      revenueGrowth !== null && revenueGrowth !== undefined ? Number(revenueGrowth) * 100 : null, // percentage
+    eps: eps !== null && eps !== undefined ? Number(eps) : null,
+    freeCashflow: freeCashflow !== null && freeCashflow !== undefined ? Number(freeCashflow) : null,
+    roe,
+    debtToEquity,
+  }
+}
+
 export async function getYahooQuoteSummary(symbol: string): Promise<YahooQuoteSummaryData | null> {
   const rawSymbol = symbol.trim().toUpperCase()
   const now = Date.now()
@@ -114,50 +177,7 @@ export async function getYahooQuoteSummary(symbol: string): Promise<YahooQuoteSu
       const summary = json?.quoteSummary?.result?.[0]
       if (!summary) return null
 
-      const detail = summary.summaryDetail || {}
-      const stats = summary.defaultKeyStatistics || {}
-      const financial = summary.financialData || {}
-
-      const pe = detail.trailingPE?.raw ?? stats.trailingPE?.raw ?? null
-      const forwardPe = detail.forwardPE?.raw ?? stats.forwardPE?.raw ?? null
-      const pb = stats.priceToBook?.raw ?? null
-      const evEbitda = stats.enterpriseToEbitda?.raw ?? null
-      const marketCap = detail.marketCap?.raw ?? stats.enterpriseValue?.raw ?? null
-      const dividendYield = detail.dividendYield?.raw ?? detail.trailingAnnualDividendYield?.raw ?? null
-      const payoutRatio = detail.payoutRatio?.raw ?? null
-
-      const revenue = financial.totalRevenue?.raw ?? null
-      const revenueGrowth = financial.revenueGrowth?.raw ?? null
-      const eps = stats.trailingEps?.raw ?? detail.trailingEps?.raw ?? null
-      const freeCashflow = financial.freeCashflow?.raw ?? financial.operatingCashflow?.raw ?? null
-
-      const roeRaw = financial.returnOnEquity?.raw ?? null
-      const deRaw = financial.debtToEquity?.raw ?? null
-      const roe = roeRaw !== null && roeRaw !== undefined ? Number((Number(roeRaw) * 100).toFixed(2)) : null
-      let debtToEquity: number | null = null
-      if (deRaw !== null && deRaw !== undefined) {
-        const val = Number(deRaw)
-        debtToEquity = val > 15 ? Number((val / 100).toFixed(2)) : Number(val.toFixed(2))
-      }
-
-      const result: YahooQuoteSummaryData = {
-        pe: pe !== null && pe !== undefined ? Number(pe) : null,
-        forwardPe: forwardPe !== null && forwardPe !== undefined ? Number(forwardPe) : null,
-        pb: pb !== null && pb !== undefined ? Number(pb) : null,
-        evEbitda: evEbitda !== null && evEbitda !== undefined ? Number(evEbitda) : null,
-        marketCap: marketCap !== null && marketCap !== undefined ? Number(marketCap) : null,
-        dividendYield:
-          dividendYield !== null && dividendYield !== undefined ? Number(dividendYield) * 100 : null, // percentage
-        payoutRatio:
-          payoutRatio !== null && payoutRatio !== undefined ? Number(payoutRatio) * 100 : null, // percentage
-        revenue: revenue !== null && revenue !== undefined ? Number(revenue) : null,
-        revenueGrowth:
-          revenueGrowth !== null && revenueGrowth !== undefined ? Number(revenueGrowth) * 100 : null, // percentage
-        eps: eps !== null && eps !== undefined ? Number(eps) : null,
-        freeCashflow: freeCashflow !== null && freeCashflow !== undefined ? Number(freeCashflow) : null,
-        roe,
-        debtToEquity,
-      }
+      const result = parseYahooQuoteSummary(summary)
 
       quoteSummaryCache.set(rawSymbol, { data: result, timestamp: Date.now() })
       return result

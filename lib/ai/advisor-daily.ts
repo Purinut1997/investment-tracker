@@ -10,6 +10,7 @@ import { callGemini } from './gemini-client'
 import { formatMarketObservation, getObservationTime } from './advisor-evidence'
 import { advisorDate, advisorDayBounds, matchesLegacyReport } from './advisor-date'
 import { advisorFlags } from './advisor-rollout'
+import { dailyBriefFreshness, dailyBriefPortfolioKey, dailyBriefSnapshotKey, legacyDailyBriefKey } from './daily-brief-freshness'
 import {
   getUnifiedPortfolioContext,
   formatUnifiedContextPrompt,
@@ -19,15 +20,21 @@ import {
 
 const legacySelect = { id: true, prompt: true, response: true, modelUsed: true, createdAt: true } as const
 
-export async function readAdvisorBrief(userId: string, date: string) {
+export async function readAdvisorBrief(userId: string, date: string, currentKey?: string | null) {
   const bounds = advisorDayBounds(date)
   if (!bounds) return null
+  const keyForToday = () => currentKey !== undefined
+    ? Promise.resolve(currentKey)
+    : date === advisorDate() ? dailyBriefPortfolioKey(userId) : Promise.resolve(null)
   if (advisorFlags(userId).daily) {
     const report = await prisma.advisorReport.findFirst({
       where: { userId, reportDate: date }, orderBy: { revision: 'desc' },
-      select: { id: true, text: true, modelUsed: true, createdAt: true, asOf: true, revision: true },
+      select: { id: true, text: true, modelUsed: true, createdAt: true, asOf: true, revision: true, snapshot: true },
     })
-    if (report) return report
+    if (report) {
+      const { snapshot, ...brief } = report
+      return { ...brief, freshness: dailyBriefFreshness(dailyBriefSnapshotKey(snapshot), await keyForToday()) }
+    }
   }
   const old = await prisma.aiAdviceLog.findFirst({
     where: {
@@ -37,7 +44,8 @@ export async function readAdvisorBrief(userId: string, date: string) {
     orderBy: { createdAt: 'desc' }, select: legacySelect,
   })
   return old && matchesLegacyReport(old.prompt, date)
-    ? { id: old.id, text: old.response, modelUsed: old.modelUsed, createdAt: old.createdAt, asOf: null, revision: null }
+    ? { id: old.id, text: old.response, modelUsed: old.modelUsed, createdAt: old.createdAt, asOf: null, revision: null,
+      freshness: dailyBriefFreshness(legacyDailyBriefKey(old.prompt), await keyForToday()) }
     : null
 }
 
@@ -98,8 +106,12 @@ export async function generateAdvisorBrief(userId: string, date: string, force: 
   const replay = await prisma.advisorReport.findUnique({ where: {
     userId_reportDate_requestId: { userId, reportDate: date, requestId },
   } })
-  const existing = replay ?? (!force ? await findLatest() : null)
-  if (existing) return { status: 'cached' as const, report: existing }
+  if (replay) return { status: 'cached' as const, report: replay }
+  const portfolioKey = await dailyBriefPortfolioKey(userId)
+  const existing = !force ? await findLatest() : null
+  if (existing && dailyBriefSnapshotKey(existing.snapshot) === portfolioKey) {
+    return { status: 'cached' as const, report: existing }
+  }
   const token = randomUUID()
   const leaseEnd = new Date(startedAt + 90_000)
   try {
@@ -117,11 +129,14 @@ export async function generateAdvisorBrief(userId: string, date: string, force: 
     const sameRequest = await prisma.advisorReport.findUnique({
       where: { userId_reportDate_requestId: { userId, reportDate: date, requestId } },
     })
-    if (sameRequest || (!force && latest)) return { status: 'cached' as const, report: sameRequest ?? latest! }
+    if (sameRequest) return { status: 'cached' as const, report: sameRequest }
+    if (!force && latest && dailyBriefSnapshotKey(latest.snapshot) === portfolioKey) {
+      return { status: 'cached' as const, report: latest }
+    }
     const { settings, asOf, ...marketSnapshot } = await loadDailySnapshot(userId, force)
     const plan = advisorFlags(userId).planning
       ? await getLatestAdvisorRun(userId, await getAdvisorPolicy(userId)) : null
-    const snapshot = { ...marketSnapshot, planId: plan && !plan.stale ? plan.id : null }
+    const snapshot = { ...marketSnapshot, portfolioKey, planId: plan && !plan.stale ? plan.id : null }
     if (advisorDate(asOf) !== date) return { status: 'date_changed' as const }
     const estimated = snapshot.estimatedTotals ? ' (ประมาณการ)' : ''
     let text = `1. **ภาพรวมตลาด**\n${snapshot.market.join('\n')}\n\n2. **ภาพรวมพอร์ต**\n- สินทรัพย์ ${snapshot.invested.toLocaleString('th-TH')} ${snapshot.baseCurrency}${estimated} · เงินสด ${snapshot.cash.toLocaleString('th-TH')} ${snapshot.baseCurrency}${estimated}\n\n3. **สิ่งที่ต้องตรวจ**\n- ตรวจเวลาของราคาและแผนที่บันทึกไว้ก่อนเปลี่ยนการจัดสรร`

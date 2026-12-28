@@ -4,7 +4,7 @@ import { adviceCacheKey } from '@/lib/ai/advice-cache-key'
 import { withLedgerTransaction } from './transaction-ledger'
 
 export class LedgerRequestError extends Error {
-  constructor(message: string, public readonly status: number) { super(message) }
+  constructor(message: string, public readonly status: number, public readonly code?: string) { super(message) }
 }
 
 export async function withLedgerRequest<T>(

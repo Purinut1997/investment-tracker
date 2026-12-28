@@ -15,6 +15,8 @@ import { resolveMarketQuote } from './resolver'
 import { invalidatePriceCache } from './cache-layer'
 import { getInFlightSummary, getUserSummaryCache, invalidateUserPortfolioCache, reconcileHoldingPrice, setInFlightSummary } from '../analytics/holdings'
 import { getDividendIntelligence } from '../dividends/dividend-analyzer'
+import { parseYahooQuoteSummary } from './yahoo-crumb'
+import { parseHistoricalStats } from './historical-stats'
 
 async function runTests() {
   console.log('🧪 Starting Price Sync & Cache Invalidation Unit Tests...\n')
@@ -309,6 +311,96 @@ async function runTests() {
         'Upcoming ex-dividend date must be in the future'
       )
       console.log(`✅ Test 6 Passed: Weekly Dividend ETF (CHPY) analyzed in ${elapsedMs}ms without infinite loop`)
+    }
+
+    // ── Test 7: parseYahooQuoteSummary normalizes D/E % to ratio and ETF yield fallback ──
+    {
+      const nvda = parseYahooQuoteSummary({
+        financialData: { debtToEquity: { raw: 14.517 } },
+      })
+      assert.strictEqual(nvda.debtToEquity, 0.15, 'NVDA D/E 14.517% should convert to 0.15x')
+
+      const delta = parseYahooQuoteSummary({
+        financialData: { debtToEquity: { raw: 1.119 } },
+      })
+      assert.strictEqual(delta.debtToEquity, 0.01, 'DELTA.BK D/E 1.119% should convert to 0.01x')
+
+      const advanc = parseYahooQuoteSummary({
+        financialData: { debtToEquity: { raw: 689.648 } },
+      })
+      assert.strictEqual(advanc.debtToEquity, 6.9, 'ADVANC.BK D/E 689.648% should convert to 6.9x')
+
+      const zeroDebt = parseYahooQuoteSummary({
+        financialData: { debtToEquity: { raw: 0 } },
+      })
+      assert.strictEqual(zeroDebt.debtToEquity, 0, 'Zero D/E should remain 0')
+
+      const missingDebt = parseYahooQuoteSummary({
+        financialData: { debtToEquity: {} },
+      })
+      assert.strictEqual(missingDebt.debtToEquity, null, 'Missing D/E should be null')
+
+      const schd = parseYahooQuoteSummary({
+        summaryDetail: {
+          dividendYield: {},
+          trailingAnnualDividendYield: { raw: 0 },
+          yield: { raw: 0.0298 },
+        },
+      })
+      assert.ok(
+        schd.dividendYield !== null && Math.abs(schd.dividendYield - 2.98) < 0.001,
+        `SCHD ETF yield should fall back to summaryDetail.yield (got ${schd.dividendYield})`
+      )
+
+      const tsla = parseYahooQuoteSummary({
+        summaryDetail: {
+          dividendYield: { raw: 0 },
+          yield: {},
+        },
+      })
+      assert.strictEqual(tsla.dividendYield, 0, 'Non-dividend stock TSLA should keep 0 yield')
+
+      console.log('✅ Test 7 Passed: parseYahooQuoteSummary D/E ratio & ETF dividendYield accurate')
+    }
+
+    // ── Test 8: parseHistoricalStats guards return5Y when history < 55 months ──
+    {
+      const makeMonthlyChart = (months: number) => {
+        const nowSec = Math.floor(Date.now() / 1000)
+        const timestamps: number[] = []
+        const closes: number[] = []
+        for (let i = months - 1; i >= 0; i--) {
+          timestamps.push(nowSec - i * 30 * 86400)
+          closes.push(100 + (months - 1 - i))
+        }
+        return {
+          meta: {},
+          events: {},
+          timestamp: timestamps,
+          indicators: { quote: [{ close: closes }] },
+        }
+      }
+
+      const shortStats = parseHistoricalStats(makeMonthlyChart(24), 124)
+      assert.strictEqual(
+        shortStats.performance.return5Y,
+        null,
+        'return5Y should be null when fewer than 55 monthly bars are present'
+      )
+
+      const fullStats = parseHistoricalStats(makeMonthlyChart(60), 160, undefined, undefined, null)
+      assert.strictEqual(
+        typeof fullStats.performance.return5Y,
+        'number',
+        'return5Y should be a number when 60 monthly bars are present'
+      )
+      assert.strictEqual(
+        fullStats.safety?.payoutRatioLabel,
+        'ไม่มีข้อมูล Payout Ratio',
+        'Missing payoutRatio should use neutral label instead of ETF assumption'
+      )
+
+      console.log('✅ Test 8 Passed: parseHistoricalStats return5Y guard & payoutRatio label accurate')
     }
 
     console.log('\n🎉 ALL PRICE SYNC UNIT TESTS PASSED!')

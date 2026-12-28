@@ -9,7 +9,7 @@
 
 import { prisma } from '../prisma'
 import { getBatchCachedOrFetchPrices } from '../market-data/cache-layer'
-import { getExchangeRate } from '../market-data/frankfurter'
+import { describeValuationRate, getValuationRates } from '../market-data/frankfurter'
 import {
   AppliedSplitBadge,
   getSplitDateKey,
@@ -107,6 +107,7 @@ export interface PortfolioPerformanceSummary {
   topWinner: { ticker: string; assetName: string; netPnLBase: number; returnPercent: number } | null
   topLoser: { ticker: string; assetName: string; netPnLBase: number; returnPercent: number } | null
   baseCurrency: string
+  valuationIssues?: string[]
 }
 
 // In-memory cache for asset performance results (TTL: 60s)
@@ -165,11 +166,12 @@ export async function calculateAssetPerformance(
       const distinctAssetIds = Array.from(
         new Set(txns.map((t) => t.assetId).filter(Boolean))
       )
-      const [usdThbRateRaw, splitsByAsset] = await Promise.all([
-        getExchangeRate('USD', baseCurrency),
+      const currencies = [...new Set(txns.map(txn => txn.asset.currency.toUpperCase()))]
+      const [rates, splitsByAsset] = await Promise.all([
+        getValuationRates(currencies, baseCurrency),
         getUserAssetSplitsMap(userId, distinctAssetIds),
       ])
-      const usdThbRate = usdThbRateRaw ?? 35.5
+      const valuationIssues = currencies.flatMap(currency => describeValuationRate(currency, baseCurrency, rates[currency]) ?? [])
 
       // Group raw transactions per asset first
       const rawTxnsByAsset = new Map<string, { asset: any; txns: typeof txns }>()
@@ -206,11 +208,7 @@ export async function calculateAssetPerformance(
         }
         assetMap.set(assetId, state)
 
-        const isUsd =
-          state.asset.currency === 'USD' ||
-          state.asset.market === 'US' ||
-          state.asset.market === 'CRYPTO'
-        const fx = isUsd ? usdThbRate : 1.0
+        const fx = rates[state.asset.currency.toUpperCase()]?.rate ?? 0
 
         const assetSplits = splitsByAsset.get(assetId) ?? []
         const timeline = mergeTxnsAndSplits(group.txns, assetSplits)
@@ -299,7 +297,7 @@ export async function calculateAssetPerformance(
               realizedGainBase: realizedGain * fx,
             })
           } else if (txn.txnType === 'DIVIDEND') {
-            const divAmount = totalAmount > 0 ? totalAmount : qty * price
+            const divAmount = totalAmount
             state.totalDividends += divAmount
             state.totalDividendsBase += divAmount * fx
             state.dividendCount += 1
@@ -328,11 +326,7 @@ export async function calculateAssetPerformance(
       let portfolioTotalInvestedCostBase = 0
 
       for (const [assetId, data] of assetEntries) {
-        const isUsd =
-          data.asset.currency === 'USD' ||
-          data.asset.market === 'US' ||
-          data.asset.market === 'CRYPTO'
-        const fx = isUsd ? usdThbRate : 1.0
+        const fx = rates[data.asset.currency.toUpperCase()]?.rate ?? 0
 
         // Realized breakdown
         const soldQty = data.realizedTrades.reduce((acc, t) => acc + t.quantity, 0)
@@ -406,7 +400,7 @@ export async function calculateAssetPerformance(
           assetName: data.asset.assetName,
           market: data.asset.market,
           assetType: data.asset.assetType,
-          currency: isUsd ? 'USD' : data.asset.currency || 'THB',
+          currency: data.asset.currency,
           status,
           soldQuantity: soldQty,
           realizedCost,
@@ -489,6 +483,7 @@ export async function calculateAssetPerformance(
         topWinner,
         topLoser,
         baseCurrency,
+        valuationIssues,
       }
 
       if (inFlightPerf.get(cacheKey) === computePromise) perfCache.set(cacheKey, { result: summaryResult, timestamp: Date.now() })

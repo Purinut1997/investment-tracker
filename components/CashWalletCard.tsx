@@ -127,6 +127,7 @@ export function CashWalletCard({ onOpenAiScan }: CashWalletCardProps) {
       mutate('/api/cash-wallet')
       mutate('/api/accounts')
       mutate('/api/portfolio/summary')
+      mutate('/api/daily-plan/latest-brief')
       setAdjustModalOpen(false)
     } catch (err: any) {
       setModalError(err.message || 'เกิดข้อผิดพลาด')

@@ -77,23 +77,128 @@ export function StockFourPillarsTab({
   }
 
   // Safe formatting for ratios
-  const displayPb = pb ? (pb > 500 ? Number((pb / 100).toFixed(2)) : Number(pb.toFixed(2))) : null
-  const effectiveRoe = roe ?? (pe && pb ? Number(((pb / pe) * 100).toFixed(1)) : 16.5)
-  const effectiveDE = debtToEquity ?? 0.65
+  const displayPb =
+    pb !== null && pb !== undefined && Number.isFinite(pb) ? Number(pb.toFixed(2)) : null
+  const effectiveRoe =
+    roe !== null && roe !== undefined && Number.isFinite(roe)
+      ? roe
+      : pe && pe > 0 && pb && pb > 0
+      ? Number(((pb / pe) * 100).toFixed(1))
+      : null
+  const effectiveDE =
+    debtToEquity !== null && debtToEquity !== undefined && Number.isFinite(debtToEquity)
+      ? debtToEquity
+      : null
 
-  // Scoring
-  const scoreMoat = 23
-  let scoreValuation = 18
-  if (pe && pe > 40) scoreValuation = 14
-  else if (pe && pe < 15) scoreValuation = 24
-  else if (pe && pe <= 25) scoreValuation = 21
+  // Data-driven Scoring (0..25 per pillar)
+  const clamp = (n: number, min = 0, max = 25) => Math.max(min, Math.min(max, n))
 
-  let scoreHealth = 20
-  if (effectiveDE <= 1.0) scoreHealth += 3
-  if (effectiveRoe >= 15) scoreHealth += 2
+  let moatRaw = 12
+  if (effectiveRoe !== null) {
+    if (effectiveRoe >= 20) moatRaw += 6
+    else if (effectiveRoe >= 15) moatRaw += 4
+    else if (effectiveRoe >= 10) moatRaw += 2
+    else if (effectiveRoe < 0) moatRaw -= 5
+  }
+  if (freeCashflow !== null && freeCashflow !== undefined) {
+    if (freeCashflow > 0) moatRaw += 4
+    else if (freeCashflow < 0) moatRaw -= 4
+  }
+  if (marketCap !== null && marketCap !== undefined) {
+    if (marketCap >= 100e9) moatRaw += 3
+    else if (marketCap >= 10e9) moatRaw += 2
+    else if (marketCap >= 1e9) moatRaw += 1
+  }
+  const scoreMoat = clamp(moatRaw)
 
-  const scoreFuture = 21
-  const totalScore = Math.min(100, scoreMoat + scoreValuation + scoreHealth + scoreFuture)
+  let valRaw = 12
+  const activePe = pe && pe > 0 ? pe : forwardPe && forwardPe > 0 ? forwardPe : null
+  if (pe !== null && pe !== undefined && pe <= 0) {
+    valRaw -= 6
+  } else if (activePe !== null) {
+    if (activePe < 15) valRaw += 8
+    else if (activePe <= 25) valRaw += 5
+    else if (activePe <= 35) valRaw += 1
+    else if (activePe <= 50) valRaw -= 2
+    else valRaw -= 5
+  }
+  if (displayPb !== null) {
+    if (displayPb > 0 && displayPb < 1.5) valRaw += 3
+    else if (displayPb > 0 && displayPb <= 4.0) valRaw += 1
+    else if (displayPb > 20) valRaw -= 1
+  }
+  if (dividendYield !== null && dividendYield !== undefined) {
+    if (dividendYield >= 4) valRaw += 2
+    else if (dividendYield >= 1.5) valRaw += 1
+  }
+  const scoreValuation = clamp(valRaw)
+
+  let healthRaw = 12
+  if (effectiveDE !== null) {
+    if (effectiveDE <= 0.5) healthRaw += 6
+    else if (effectiveDE <= 1.0) healthRaw += 4
+    else if (effectiveDE <= 2.0) healthRaw += 1
+    else if (effectiveDE <= 3.0) healthRaw -= 3
+    else healthRaw -= 6
+  }
+  if (effectiveRoe !== null) {
+    if (effectiveRoe >= 20) healthRaw += 5
+    else if (effectiveRoe >= 15) healthRaw += 4
+    else if (effectiveRoe >= 10) healthRaw += 2
+    else if (effectiveRoe < 0) healthRaw -= 5
+  }
+  if (freeCashflow !== null && freeCashflow !== undefined) {
+    if (freeCashflow > 0) healthRaw += 2
+    else if (freeCashflow < 0) healthRaw -= 3
+  }
+  const scoreHealth = clamp(healthRaw)
+
+  let futureRaw = 12
+  if (revenueGrowth !== null && revenueGrowth !== undefined) {
+    if (revenueGrowth >= 25) futureRaw += 8
+    else if (revenueGrowth >= 10) futureRaw += 5
+    else if (revenueGrowth >= 3) futureRaw += 2
+    else if (revenueGrowth >= 0) futureRaw += 0
+    else if (revenueGrowth >= -10) futureRaw -= 3
+    else futureRaw -= 6
+  }
+  if (forwardPe && pe && pe > 0 && forwardPe > 0) {
+    if (forwardPe < pe * 0.85) futureRaw += 5
+    else if (forwardPe < pe) futureRaw += 3
+    else if (forwardPe > pe * 1.15) futureRaw -= 3
+  }
+  const scoreFuture = clamp(futureRaw)
+
+  const totalScore = Math.min(100, Math.max(0, scoreMoat + scoreValuation + scoreHealth + scoreFuture))
+
+  const scoreBadge = (() => {
+    if (totalScore >= 80) {
+      return {
+        label: 'พื้นฐานแกร่งมาก',
+        badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25',
+        scoreClass: 'text-emerald-400',
+      }
+    }
+    if (totalScore >= 65) {
+      return {
+        label: 'พื้นฐานดี น่าสนใจ',
+        badgeClass: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/25',
+        scoreClass: 'text-indigo-400',
+      }
+    }
+    if (totalScore >= 50) {
+      return {
+        label: 'ปานกลาง ควรพิจารณาเพิ่ม',
+        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/25',
+        scoreClass: 'text-amber-400',
+      }
+    }
+    return {
+      label: 'ควรระมัดระวัง',
+      badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/25',
+      scoreClass: 'text-rose-400',
+    }
+  })()
 
   // Status Labels & Colors
   const peBadge = (() => {
@@ -119,12 +224,14 @@ export function StockFourPillarsTab({
   })()
 
   const deBadge = (() => {
+    if (effectiveDE === null) return { label: 'ไม่มีข้อมูล', color: 'text-slate-400 bg-slate-800 border-slate-700' }
     if (effectiveDE <= 1.0) return { label: 'หนี้ต่ำ ปลอดภัยสูง (< 1.0 เท่า)', color: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30' }
     if (effectiveDE <= 2.0) return { label: 'เกณฑ์ปลอดภัย (1.0 - 2.0 เท่า)', color: 'text-indigo-300 bg-indigo-500/15 border-indigo-500/30' }
     return { label: 'หนี้ค่อนข้างสูง (> 2.0 เท่า)', color: 'text-rose-300 bg-rose-500/15 border-rose-500/30' }
   })()
 
   const roeBadge = (() => {
+    if (effectiveRoe === null) return { label: 'ไม่มีข้อมูล', color: 'text-slate-400 bg-slate-800 border-slate-700' }
     if (effectiveRoe >= 15) return { label: 'ยอดเยี่ยม (> 15% สม่ำเสมอ)', color: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30' }
     if (effectiveRoe >= 10) return { label: 'ดีตามเกณฑ์ (10 - 15%)', color: 'text-indigo-300 bg-indigo-500/15 border-indigo-500/30' }
     return { label: 'ต่ำกว่าเกณฑ์ (< 10%)', color: 'text-amber-300 bg-amber-500/15 border-amber-500/30' }
@@ -158,10 +265,10 @@ export function StockFourPillarsTab({
           {/* Quick Score Badge */}
           <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1017] border border-white/[0.08] shrink-0 self-start sm:self-auto">
             <span className="text-xs text-slate-400 font-medium">คะแนนความพร้อม:</span>
-            <span className="text-xl font-black text-emerald-400 font-mono">{totalScore}</span>
+            <span className={`text-xl font-black font-mono ${scoreBadge.scoreClass}`}>{totalScore}</span>
             <span className="text-xs text-slate-500 font-mono">/100</span>
-            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-              {totalScore >= 80 ? 'พื้นฐานแกร่งมาก' : 'พื้นฐานน่าสนใจ'}
+            <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${scoreBadge.badgeClass}`}>
+              {scoreBadge.label}
             </span>
           </div>
         </div>
@@ -227,13 +334,23 @@ export function StockFourPillarsTab({
               <ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />
               <span>มีข้อได้เปรียบทางการแข่งขันที่คู่แข่งเลียนแบบได้ยากหรือไม่? (Economic Moat)</span>
             </div>
-            <p className="text-slate-300 text-xs sm:text-[13.5px]">
-              มีแต้มต่อทางธุรกิจที่คู่แข่งเข้ามาแย่งส่วนแบ่งได้ยาก เช่น{' '}
-              <strong className="text-indigo-200 font-bold">ต้นทุนการย้ายค่ายสูง (Switching Cost)</strong>,{' '}
-              <strong className="text-indigo-200 font-bold">ผลของเครือข่าย (Network Effect)</strong> หรือการถือครอง{' '}
-              <strong className="text-indigo-200 font-bold">สิทธิบัตรและโครงสร้างพื้นฐานขนาดใหญ่</strong>
-            </p>
-
+            {structuredAi?.strengths && structuredAi.strengths.length > 0 ? (
+              <ul className="space-y-1.5 text-slate-300 text-xs sm:text-[13.5px]">
+                {structuredAi.strengths.slice(0, 3).map((item, idx) => (
+                  <li key={idx} className="flex items-start gap-2">
+                    <span className="text-indigo-400 font-bold">•</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-slate-300 text-xs sm:text-[13.5px]">
+                มีแต้มต่อทางธุรกิจที่คู่แข่งเข้ามาแย่งส่วนแบ่งได้ยาก เช่น{' '}
+                <strong className="text-indigo-200 font-bold">ต้นทุนการย้ายค่ายสูง (Switching Cost)</strong>,{' '}
+                <strong className="text-indigo-200 font-bold">ผลของเครือข่าย (Network Effect)</strong> หรือการถือครอง{' '}
+                <strong className="text-indigo-200 font-bold">สิทธิบัตรและโครงสร้างพื้นฐานขนาดใหญ่</strong>
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -367,10 +484,12 @@ export function StockFourPillarsTab({
             <div className="text-right sm:min-w-[120px] shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.06] pt-1.5 sm:pt-0 sm:pl-3">
               <div className="text-xs text-slate-400">รายได้ล่าสุด</div>
               <div className="text-base sm:text-lg font-black text-white font-mono">
-                {revenue ? formatLarge(revenue) : 'สม่ำเสมอ'}
+                {revenue !== null && revenue !== undefined ? `${currencySymbol}${formatLarge(revenue)}` : 'N/A'}
               </div>
-              {revenueGrowth && (
-                <div className="text-[11px] text-emerald-400 font-mono">YoY: +{revenueGrowth}%</div>
+              {revenueGrowth !== null && revenueGrowth !== undefined && (
+                <div className={`text-[11px] font-mono ${revenueGrowth >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  YoY: {revenueGrowth > 0 ? '+' : ''}{revenueGrowth}%
+                </div>
               )}
             </div>
           </div>
@@ -392,7 +511,7 @@ export function StockFourPillarsTab({
             <div className="text-right sm:min-w-[110px] shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.06] pt-1.5 sm:pt-0 sm:pl-3">
               <div className="text-xs text-slate-400">D/E ปัจจุบัน</div>
               <div className="text-lg sm:text-xl font-black text-white font-mono">
-                {effectiveDE ? `${effectiveDE} เท่า` : 'N/A'}
+                {effectiveDE !== null ? `${effectiveDE.toFixed(2)} เท่า` : 'N/A'}
               </div>
             </div>
           </div>
@@ -413,8 +532,16 @@ export function StockFourPillarsTab({
             </div>
             <div className="text-right sm:min-w-[110px] shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.06] pt-1.5 sm:pt-0 sm:pl-3">
               <div className="text-xs text-slate-400">ROE ปัจจุบัน</div>
-              <div className="text-lg sm:text-xl font-black text-emerald-400 font-mono">
-                {effectiveRoe ? `${effectiveRoe}%` : 'N/A'}
+              <div
+                className={`text-lg sm:text-xl font-black font-mono ${
+                  effectiveRoe === null
+                    ? 'text-slate-400'
+                    : effectiveRoe < 0
+                    ? 'text-rose-400'
+                    : 'text-emerald-400'
+                }`}
+              >
+                {effectiveRoe !== null ? `${effectiveRoe}%` : 'N/A'}
               </div>
             </div>
           </div>
@@ -450,26 +577,45 @@ export function StockFourPillarsTab({
               <TrendingUp className="w-4 h-4 text-emerald-400" />
               <span>แผนการเติบโตในอนาคต (Growth Catalysts)</span>
             </div>
-            <ul className="space-y-1.5 text-slate-200 leading-relaxed">
-              <li className="flex items-start gap-1.5">
-                <span className="text-emerald-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">การขยายกิจการ:</strong> ขยายกำลังผลิต เพิ่มสาขา หรือลงทุนเทคโนโลยีเพื่อเพิ่มส่วนแบ่งตลาด
-                </span>
-              </li>
-              <li className="flex items-start gap-1.5">
-                <span className="text-emerald-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">การออกผลิตภัณฑ์ใหม่:</strong> เน้นสินค้าบริการที่มีอัตรากำไร (Margin) สูงขึ้น
-                </span>
-              </li>
-              <li className="flex items-start gap-1.5">
-                <span className="text-emerald-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">การบุกตลาดใหม่:</strong> ขยายฐานลูกค้าไปยังกลุ่มหรือภูมิภาคใหม่ๆ ที่มีกำลังซื้อ
-                </span>
-              </li>
-            </ul>
+            {structuredAi?.strengths && structuredAi.strengths.length > 0 ? (
+              <div className="space-y-2 text-slate-200 leading-relaxed">
+                <ul className="space-y-1.5">
+                  {structuredAi.strengths.map((item, idx) => (
+                    <li key={idx} className="flex items-start gap-1.5">
+                      <span className="text-emerald-400 font-bold">•</span>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+                {structuredAi.latestNewsCatalyst && (
+                  <p className="pt-2 border-t border-emerald-500/20 text-xs text-emerald-200/90 leading-relaxed">
+                    <strong className="text-emerald-300">ปัจจัยเร่งล่าสุด:</strong>{' '}
+                    {structuredAi.latestNewsCatalyst}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <ul className="space-y-1.5 text-slate-200 leading-relaxed">
+                <li className="flex items-start gap-1.5">
+                  <span className="text-emerald-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">การขยายกิจการ:</strong> ขยายกำลังผลิต เพิ่มสาขา หรือลงทุนเทคโนโลยีเพื่อเพิ่มส่วนแบ่งตลาด
+                  </span>
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <span className="text-emerald-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">การออกผลิตภัณฑ์ใหม่:</strong> เน้นสินค้าบริการที่มีอัตรากำไร (Margin) สูงขึ้น
+                  </span>
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <span className="text-emerald-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">การบุกตลาดใหม่:</strong> ขยายฐานลูกค้าไปยังกลุ่มหรือภูมิภาคใหม่ๆ ที่มีกำลังซื้อ
+                  </span>
+                </li>
+              </ul>
+            )}
           </div>
 
           {/* Key Risks */}
@@ -478,26 +624,37 @@ export function StockFourPillarsTab({
               <AlertTriangle className="w-4 h-4 text-rose-400" />
               <span>ความเสี่ยงที่อาจกระทบธุรกิจ (Key Risks)</span>
             </div>
-            <ul className="space-y-1.5 text-slate-200 leading-relaxed">
-              <li className="flex items-start gap-1.5">
-                <span className="text-rose-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">การเปลี่ยนแปลงทางเทคโนโลยี (Disruption):</strong> เทคโนโลยีใหม่อาจทำให้สินค้าเดิมล้าสมัย
-                </span>
-              </li>
-              <li className="flex items-start gap-1.5">
-                <span className="text-rose-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">กฎหมายควบคุมจากภาครัฐ:</strong> มาตรการคุมราคา กฎระเบียบผูกขาด หรือภาษีนำเข้า
-                </span>
-              </li>
-              <li className="flex items-start gap-1.5">
-                <span className="text-rose-400 font-bold">•</span>
-                <span>
-                  <strong className="text-white">พฤติกรรมผู้บริโภคเปลี่ยน:</strong> การเปลี่ยนแปลงความนิยม หรือสงครามตัดราคาจากคู่แข่ง
-                </span>
-              </li>
-            </ul>
+            {structuredAi?.risks && structuredAi.risks.length > 0 ? (
+              <ul className="space-y-1.5 text-slate-200 leading-relaxed">
+                {structuredAi.risks.map((item, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="text-rose-400 font-bold">•</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <ul className="space-y-1.5 text-slate-200 leading-relaxed">
+                <li className="flex items-start gap-1.5">
+                  <span className="text-rose-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">การเปลี่ยนแปลงทางเทคโนโลยี (Disruption):</strong> เทคโนโลยีใหม่อาจทำให้สินค้าเดิมล้าสมัย
+                  </span>
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <span className="text-rose-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">กฎหมายควบคุมจากภาครัฐ:</strong> มาตรการคุมราคา กฎระเบียบผูกขาด หรือภาษีนำเข้า
+                  </span>
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <span className="text-rose-400 font-bold">•</span>
+                  <span>
+                    <strong className="text-white">พฤติกรรมผู้บริโภคเปลี่ยน:</strong> การเปลี่ยนแปลงความนิยม หรือสงครามตัดราคาจากคู่แข่ง
+                  </span>
+                </li>
+              </ul>
+            )}
           </div>
         </div>
 

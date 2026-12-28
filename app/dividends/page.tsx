@@ -4,6 +4,7 @@ import React, { useState, useMemo } from 'react'
 import Link from 'next/link'
 import useSWR from 'swr'
 import { AppShell } from '@/components/AppShell'
+import { PortfolioValuationNotice } from '@/components/PortfolioValuationNotice'
 import { PageHeader } from '@/components/PageHeader'
 import {
   Coins,
@@ -63,7 +64,11 @@ export default function DividendsPage() {
   const [searchError, setSearchError] = useState<string | null>(null)
 
   const summary = data?.summary
+  const formatBaseAmount = (value?: number | null) => value == null ? '—'
+    : new Intl.NumberFormat('th-TH', { style: 'currency', currency: summary?.baseCurrency ?? 'THB' }).format(value)
   const items: PortfolioDividendItem[] = data?.items || []
+  const nextXd = items.find(item => item.dividendData.latestDividend &&
+    item.dividendData.upcomingDividend.daysRemaining >= 0 && item.dividendData.upcomingDividend.daysRemaining <= 60)
 
   // Filter items based on active tab and search
   const filteredHoldings = useMemo(() => {
@@ -80,7 +85,7 @@ export default function DividendsPage() {
 
       // 2. Tab Filter
       if (filterTab === 'soon') {
-        if (dividendData.upcomingDividend.daysRemaining > 30) return false
+        if (!dividendData.latestDividend || dividendData.upcomingDividend.daysRemaining < 0 || dividendData.upcomingDividend.daysRemaining > 30) return false
       } else if (filterTab === 'high_yield') {
         const yieldVal = item.userMetrics.dividendYieldPercent || dividendData.latestDividend?.yieldPercent || 0
         if (yieldVal < 4.0) return false
@@ -122,7 +127,7 @@ export default function DividendsPage() {
         <PageHeader
           eyebrow="Dividend Intelligence & Ex-Dividend Analytics"
           title="ปฏิทินปันผล & สถิติหุ้นวันขึ้น XD (Dividend Tracker)"
-          description="ติดตามกำหนดการขึ้นเครื่องหมาย XD ของหุ้นในพอร์ต นับถอยหลังรอบจ่ายถัดไป ตรวจสอบสถิติปันผลย้อนหลัง 5 ปี และวิเคราะห์ราคาหุ้นร่วง/ฟื้นตัวหลัง XD"
+          description="ดูวัน XD คาดการณ์ ประวัติเงินปันผล และสถิติราคาก่อนและหลัง XD"
           action={
             <div className="flex flex-wrap items-center gap-2">
               <Link
@@ -152,6 +157,24 @@ export default function DividendsPage() {
           }
         />
 
+        <PortfolioValuationNotice issues={data?.valuationIssues} />
+        <div className="grid gap-3 sm:grid-cols-3">
+          <section className="rounded-xl border border-white/10 p-4">
+            <h2 className="text-sm font-semibold text-white">ปันผลที่รับแล้ว</h2>
+            <Link href="/transactions?type=DIVIDEND" className="mt-2 inline-flex min-h-11 items-center text-sm text-indigo-200">
+              ดูรายการเงินเข้าจริง
+            </Link>
+          </section>
+          <section className="rounded-xl border border-white/10 p-4">
+            <h2 className="text-sm font-semibold text-white">วันจ่ายที่ประกาศแล้ว</h2>
+            <p className="mt-2 text-xs text-slate-400">ยังไม่มีวันจ่ายที่ยืนยันจากแหล่งข้อมูลของหน้านี้</p>
+          </section>
+          <section className="rounded-xl border border-white/10 p-4">
+            <h2 className="text-sm font-semibold text-white">คาดการณ์จากประวัติ</h2>
+            <p className="mt-2 text-xs text-slate-400">ประมาณจากวัน XD และเงินปันผลในอดีต ยอดจริงดูจากรายการเงินเข้า</p>
+          </section>
+        </div>
+
         {/* Top KPI Metrics Banner */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {/* Card 1: Annual Projected Dividend Income */}
@@ -163,17 +186,17 @@ export default function DividendsPage() {
               </div>
             </div>
             <div className="mt-2 text-2xl font-extrabold text-white font-mono tracking-tight">
-              {summary ? `฿${summary.totalPortfolioAnnualIncomeBase.toLocaleString()}` : '฿0.00'}
+              {formatBaseAmount(summary?.totalPortfolioAnnualIncomeBase)}
             </div>
             <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
               <span>Dividend Yield:</span>
               <strong className="text-emerald-400 font-mono">
-                {summary ? `${summary.weightedYieldPercent}%` : '0%'}
+                {summary?.weightedYieldPercent != null ? `${summary.weightedYieldPercent}%` : '—'}
               </strong>
               <span className="text-slate-600">•</span>
               <span>YoC:</span>
               <strong className="text-indigo-300 font-mono">
-                {summary ? `${summary.weightedYieldOnCostPercent}%` : '0%'}
+                {summary?.weightedYieldOnCostPercent != null ? `${summary.weightedYieldOnCostPercent}%` : '—'}
               </strong>
             </div>
           </div>
@@ -181,21 +204,21 @@ export default function DividendsPage() {
           {/* Card 2: Next Expected Payout */}
           <div className="p-4 rounded-2xl bg-[#12151C] border border-white/[0.08] relative overflow-hidden shadow-lg shadow-black/20">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="font-semibold">รอบปันผลถัดไป (ใน 60 วัน)</span>
+              <span className="font-semibold">ปันผลประมาณการจากรอบ XD ใน 60 วัน</span>
               <div className="w-8 h-8 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center">
                 <Calendar className="w-4 h-4" />
               </div>
             </div>
             <div className="mt-2 text-2xl font-extrabold text-indigo-300 font-mono tracking-tight">
-              {summary ? `฿${summary.totalNextExpectedPayoutBase.toLocaleString()}` : '฿0.00'}
+              {formatBaseAmount(summary?.totalNextExpectedPayoutBase)}
             </div>
             <div className="mt-1 text-[11px] text-slate-400 truncate">
-              {items.length > 0 ? (
+              {nextXd ? (
                 <>
-                  ตัวถัดไป: <strong className="text-white">{items[0].holding.ticker}</strong> (อีก {items[0].dividendData.upcomingDividend.daysRemaining} วัน)
+                  คาดว่า XD ถัดไป: <strong className="text-white">{nextXd.holding.ticker}</strong> (อีก {nextXd.dividendData.upcomingDividend.daysRemaining} วัน)
                 </>
               ) : (
-                'ไม่มีรอบปันผลเร็วๆ นี้'
+                'ไม่มีรอบ XD คาดการณ์ใน 60 วัน'
               )}
             </div>
           </div>
@@ -203,13 +226,13 @@ export default function DividendsPage() {
           {/* Card 3: Upcoming XD Count */}
           <div className="p-4 rounded-2xl bg-[#12151C] border border-white/[0.08] relative overflow-hidden shadow-lg shadow-black/20">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="font-semibold">หุ้นขึ้น XD ใน 30 วัน</span>
+              <span className="font-semibold">หุ้นที่คาดว่าจะขึ้น XD ใน 30 วัน</span>
               <div className="w-8 h-8 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center">
                 <Clock className="w-4 h-4" />
               </div>
             </div>
             <div className="mt-2 text-2xl font-extrabold text-amber-300 font-mono tracking-tight">
-              {items.filter((i) => i.dividendData.upcomingDividend.daysRemaining <= 30).length} ตัว
+              {items.filter(i => i.dividendData.latestDividend && i.dividendData.upcomingDividend.daysRemaining >= 0 && i.dividendData.upcomingDividend.daysRemaining <= 30).length} ตัว
             </div>
             <div className="mt-1 text-[11px] text-slate-400">
               จากหุ้นทั้งหมด {items.length} ตัวในพอร์ต
@@ -225,10 +248,13 @@ export default function DividendsPage() {
               </div>
             </div>
             <div className="mt-2 text-2xl font-extrabold text-sky-300 font-mono tracking-tight">
-              {summary ? `${summary.portfolioAvgRecoveryDays} วัน` : '-'}
+              {summary?.portfolioAvgRecoveryDays != null ? `${summary.portfolioAvgRecoveryDays} วัน` : 'ข้อมูลไม่เพียงพอ'}
             </div>
             <div className="mt-1 text-[11px] text-slate-400">
-              ราคาเปิดร่วงเฉลี่ย: <strong className="text-amber-400 font-mono">{summary ? `${summary.portfolioAvgDropPercent}%` : '-'}</strong>
+              {summary?.recoverySampleCount > 0 && <p>ฟื้นตัว {summary.recoverySampleCount} ตัวอย่าง</p>}
+              {summary?.portfolioAvgDropPercent != null && (
+                <p>ราคาเปิดเปลี่ยนเฉลี่ย {summary.portfolioAvgDropPercent}% · {summary.dropSampleCount} ตัวอย่าง</p>
+              )}
             </div>
           </div>
         </div>
@@ -320,7 +346,7 @@ export default function DividendsPage() {
             <div className="flex items-center gap-1.5">
               {[
                 { id: 'all', label: '🌟 ทั้งหมดในพอร์ต' },
-                { id: 'soon', label: '⚡ ขึ้น XD ใน 30 วัน' },
+                { id: 'soon', label: 'คาดว่าจะขึ้น XD ใน 30 วัน' },
                 { id: 'high_yield', label: '💰 ปันผลสูง (> 4%)' },
                 { id: 'th', label: '🇹🇭 หุ้นไทย' },
                 { id: 'us', label: '🇺🇸 หุ้นสหรัฐฯ' },

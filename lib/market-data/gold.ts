@@ -12,6 +12,9 @@ export const THAI_965_PURITY = 0.965
 // Effective troy ounces of pure gold in 1 Thai 96.5% baht-gold bar (~0.472952 oz)
 export const THAI_BAHT_965_OZ_FACTOR = (GRAMS_PER_THAI_BAHT_BAR / GRAMS_PER_TROY_OZ) * THAI_965_PURITY
 
+// Historical rows under this label may have used an assumed exchange rate.
+export const LEGACY_THAI_GOLD_PROVIDER = 'yahoo-gold965'
+
 const GOLD_SPOT_ALIASES = new Set([
   'XAU',
   'XAUUSD',

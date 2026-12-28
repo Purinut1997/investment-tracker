@@ -58,7 +58,7 @@ export interface UserPositionStats {
 
 export interface DividendIntelligence {
   hasDividends: boolean
-  frequency: 'Quarterly' | 'Semi-Annual' | 'Monthly' | 'Annual' | 'Irregular' | 'None'
+  frequency: 'Weekly' | 'Quarterly' | 'Semi-Annual' | 'Monthly' | 'Annual' | 'Irregular' | 'None'
   frequencyTitle?: string
   frequencyBadge?: string
   frequencyLabel: string
@@ -69,6 +69,14 @@ export interface DividendIntelligence {
   previousPayout: HistoricalDividendItem | null
   history: HistoricalDividendItem[]
   annualBreakdown: AnnualDividendSummary[]
+}
+
+export const dividendPaymentsPerYear: Partial<Record<DividendIntelligence['frequency'], number>> = {
+  Weekly: 52,
+  Monthly: 12,
+  Quarterly: 4,
+  'Semi-Annual': 2,
+  Annual: 1,
 }
 
 export interface HistoricalPerformance {
@@ -152,7 +160,10 @@ export function parseHistoricalStats(
   const closes: (number | null)[] = chartResult?.indicators?.quote?.[0]?.close || []
 
   // 1. Process Dividends
-  const divEntries = Object.values(rawDividends) as Array<{ amount: number; date: number }>
+  const nowSec = Math.floor(Date.now() / 1000)
+  const divEntries = (Object.values(rawDividends) as Array<{ amount: number; date: number }>)
+    .filter((entry) => Number.isFinite(entry?.date) && entry.date > 0 && entry.date <= nowSec &&
+      Number.isFinite(entry.amount) && entry.amount > 0)
   divEntries.sort((a, b) => b.date - a.date)
 
   const history: HistoricalDividendItem[] = divEntries.map((item) => {
@@ -172,7 +183,7 @@ export function parseHistoricalStats(
   const previousPayout = history[1] || null
 
   // Calculate TTM Dividends (past 365 days from now)
-  const oneYearAgoSec = Math.floor(Date.now() / 1000) - 365 * 24 * 60 * 60
+  const oneYearAgoSec = nowSec - 365 * 24 * 60 * 60
   const ttmItems = history.filter((h) => h.timestamp >= oneYearAgoSec)
   const ttmDividends = Number(
     ttmItems.reduce((acc, cur) => acc + cur.amount, 0).toFixed(4)
@@ -261,7 +272,7 @@ export function parseHistoricalStats(
 
     // Accurate Frequency Classification
     if ((avgDaysBetween !== null && avgDaysBetween <= 10) || avgCount >= 35) {
-      frequency = 'Monthly'
+      frequency = 'Weekly'
       frequencyTitle = 'จ่ายรายสัปดาห์'
       frequencyBadge = '~52 ครั้ง/ปี'
       frequencyLabel = 'จ่ายรายสัปดาห์ (~52 ครั้ง/ปี)'
@@ -328,6 +339,7 @@ export function parseHistoricalStats(
   if (hasDividends && latestPayout) {
     let stepDays = 91.25 // default quarterly
     if (avgDaysBetween && avgDaysBetween >= 3 && avgDaysBetween <= 18) stepDays = Math.max(1, Math.round(avgDaysBetween))
+    else if (frequency === 'Weekly') stepDays = 7
     else if (frequency === 'Monthly') stepDays = 30.5
     else if (frequency === 'Quarterly') stepDays = 91.25
     else if (frequency === 'Semi-Annual') stepDays = 182.5
@@ -427,8 +439,8 @@ export function parseHistoricalStats(
 
   // Payout Ratio analysis
   let payoutRatioStatus: DividendSafety['payoutRatioStatus'] = 'not_applicable'
-  let payoutRatioLabel = 'ดัชนี ETF / หุ้นกลุ่มทุน'
-  let payoutRatioDescription = 'กองทุน ETF กระจายความเสี่ยงจากเงินปันผลของหุ้นในตะกร้า'
+  let payoutRatioLabel = 'ไม่มีข้อมูล Payout Ratio'
+  let payoutRatioDescription = 'ไม่มีข้อมูลอัตราส่วนจ่ายปันผลต่อกำไร (เช่น เป็นกองทุน ETF หรือยังไม่มีกำไรสุทธิรายงาน)'
 
   if (payoutRatio !== null && payoutRatio !== undefined && payoutRatio > 0) {
     if (payoutRatio <= 65) {
@@ -495,7 +507,7 @@ export function parseHistoricalStats(
   const return6M = calcReturn(6)
   const return1Y = calcReturn(12)
   const return3Y = calcReturn(36)
-  const return5Y = validPoints.length > 0 ? calcReturn(validPoints.length - 1) : null
+  const return5Y = validPoints.length >= 55 ? calcReturn(Math.min(60, validPoints.length - 1)) : null
 
   const fiftyTwoWeekHigh = meta.fiftyTwoWeekHigh || null
   const fiftyTwoWeekLow = meta.fiftyTwoWeekLow || null
@@ -584,14 +596,7 @@ export function parseHistoricalStats(
     const annualEstimatedIncome = Number((shares * ttmDividends).toFixed(2))
     const monthlyEstimatedIncome = Number((annualEstimatedIncome / 12).toFixed(2))
 
-    const periodDiv =
-      frequency === 'Monthly'
-        ? 12
-        : frequency === 'Quarterly'
-        ? 4
-        : frequency === 'Semi-Annual'
-        ? 2
-        : 1
+    const periodDiv = dividendPaymentsPerYear[frequency] ?? 1
     const perPeriodEstimatedIncome = Number((annualEstimatedIncome / periodDiv).toFixed(2))
 
     const totalReceived = userDividends?.totalReceived || 0

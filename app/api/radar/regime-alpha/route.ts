@@ -1,4 +1,4 @@
-import { adviceCacheKey } from '@/lib/ai/advice-cache-key'
+import { regimeAlphaContextTag } from '@/lib/ai/regime-alpha-cache'
 import { getPositionLimit, positionBasisLabel } from '@/lib/ai/portfolio-position-limit'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
@@ -119,12 +119,9 @@ async function assembleContext(userId: string, forceRefresh = false) {
     forceRefresh,
   })
 
-  const contextTag = '[regime-context:' + adviceCacheKey({
-    limit, totalCash, valuationIssues, baseCurrency,
-    positions: holdingsResult.holdings.map(h => [h.assetId, h.quantity, h.currentValueBase, h.avgCost]),
-    market: quantReport?.regime,
-    candidates: quantReport?.candidates.map(c => [c.ticker, c.currentPrice, c.entryReadiness, c.supportS1, c.resistanceR1, c.totalScore]),
-  }) + ']'
+  const contextTag = regimeAlphaContextTag({
+    limit, totalCash, valuationIssues, baseCurrency, holdings: holdingsResult.holdings, report: quantReport,
+  })
 
   return {
     baseCurrency,

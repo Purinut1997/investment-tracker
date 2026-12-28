@@ -16,6 +16,7 @@ import {
   persistDiscoveredYahooSplits,
 } from '@/lib/market-data/split-sync'
 import { getEarningsIntelligence } from '@/lib/earnings/earnings-analyzer'
+import { buildAssetCashSnapshot } from '@/lib/analytics/asset-cash-snapshot'
 
 export interface ChartPoint {
   time: string
@@ -546,9 +547,20 @@ async function fetchFundamentalsData(
       finnhubMetric?.metric?.['52WeekLow'] ?? 0
     )
 
+    const pickPositiveYield = (v: unknown): number | null => {
+      const n = Number(v)
+      return v !== null && v !== undefined && Number.isFinite(n) && n > 0 ? n : null
+    }
+    const pickFiniteYield = (v: unknown): number | null => {
+      const n = Number(v)
+      return v !== null && v !== undefined && Number.isFinite(n) ? n : null
+    }
     let pe: number | null = finnhubMetric?.metric?.peBasicExclExtraItemsTTM ?? ySummary?.pe ?? null
     let dividendYield: number | null =
-      finnhubMetric?.metric?.dividendYieldIndicatedAnnual ?? ySummary?.dividendYield ?? null
+      pickPositiveYield(finnhubMetric?.metric?.dividendYieldIndicatedAnnual) ??
+      pickPositiveYield(ySummary?.dividendYield) ??
+      pickFiniteYield(finnhubMetric?.metric?.dividendYieldIndicatedAnnual) ??
+      pickFiniteYield(ySummary?.dividendYield)
     const finnhubMarketCapRaw = finnhubMetric?.metric?.marketCapitalization
       ? Number(finnhubMetric.metric.marketCapitalization) * 1_000_000
       : null
@@ -633,21 +645,19 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Missing symbol' }, { status: 400 })
   }
 
+  const ledgerMarket = market === 'TH' || market === 'US' || market === 'CRYPTO' ? market : null
+
   try {
     // 1. Fetch Chart, Fundamentals, User Position, and Earnings Intelligence in parallel
     // Fundamentals & Chart are both cached in-memory with long TTLs to prevent API blocking
     const [chartData, fundamentals, userTxns, earningsIntel] = await Promise.all([
       fetchChartData(rawSymbol, market, range, forceRefresh),
       fetchFundamentalsData(rawSymbol, market),
-      prisma.transaction.findMany({
-        where: {
-          userId: session.user.id,
-          asset: {
-            ticker: rawSymbol,
-          },
-        },
+      ledgerMarket ? prisma.transaction.findMany({
+        where: { userId: session.user.id, asset: { ticker: rawSymbol, market: ledgerMarket } },
         orderBy: { txnDate: 'asc' },
-      }),
+        include: { asset: { select: { currency: true, market: true } } },
+      }) : Promise.resolve([]),
       getEarningsIntelligence(rawSymbol, (market === 'TH' ? 'TH' : 'US')).catch(() => null),
     ])
 
@@ -720,9 +730,13 @@ export async function GET(req: NextRequest) {
       fundamentals.fiftyTwoWeekLow || chartData.metaFiftyTwoLow || null
 
     const dividendYield =
-      fundamentals.dividendYield !== null
+      fundamentals.dividendYield !== null && fundamentals.dividendYield > 0
         ? fundamentals.dividendYield
-        : (historicalStats?.dividends?.ttmYield ?? null)
+        : historicalStats?.dividends?.ttmYield !== null &&
+          historicalStats?.dividends?.ttmYield !== undefined &&
+          historicalStats.dividends.ttmYield > 0
+        ? historicalStats.dividends.ttmYield
+        : (fundamentals.dividendYield ?? historicalStats?.dividends?.ttmYield ?? null)
 
     const payload = {
       symbol: rawSymbol,
@@ -757,6 +771,12 @@ export async function GET(req: NextRequest) {
       debtToEquity: fundamentals.debtToEquity,
       analystTarget,
       userPosition,
+      cashSnapshot: buildAssetCashSnapshot(
+        userTxns,
+        market,
+        chartData.currency,
+        currentPrice > 0 ? userPosition?.unrealizedGain ?? null : null,
+      ),
       upcomingEarnings: earningsIntel?.upcoming ?? null,
       chartPoints: chartData.chartPoints,
       technicalLevels: chartData.technicalLevels,

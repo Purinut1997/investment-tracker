@@ -4,7 +4,7 @@
  * Powered by xlsx-js-style for complete cell styling, borders, colors, and freeze panes
  */
 
-import type { TaxReportSummary } from '@/lib/analytics/tax-fifo'
+import { formatTaxFxReference, type TaxReportSummary } from '../analytics/tax-fifo'
 import { FOREIGN_INCOME_TAX_RULE, FOREIGN_INCOME_TAX_SOURCE, foreignIncomeAssessment } from '../analytics/foreign-income-tax'
 import {
   EXCEL_COLORS as C,
@@ -162,6 +162,8 @@ export async function exportTaxReportToExcel(
   } = options
 
   const taxAssessment = foreignIncomeAssessment(repatriated)
+  const dividendEvidence = report.dividends.netOnlyCount ? ` · ปันผล ${report.dividends.netOnlyCount} รายการทราบเฉพาะยอดสุทธิ` : ''
+  const fxMeta = `ยอดแปลงจาก USD เป็นค่าประมาณ · 1 USD = ฿${usdThbRate.toFixed(2)} THB · ${formatTaxFxReference(report.fxReference)}`
   const exportedAtStr = new Date().toLocaleDateString('th-TH', {
     year: 'numeric',
     month: 'long',
@@ -180,9 +182,7 @@ export async function exportTaxReportToExcel(
     s1.push([makeTitleCell('รายงานสรุปภาษีและการจัดการลงทุนประจำปี (Annual Investment & Tax Return Summary)')])
     s1.push([
       makeMetaCell(
-        `ปีภาษี: พ.ศ. ${selectedYear + 543} (ค.ศ. ${selectedYear}) | วันที่จัดทำ: ${exportedAtStr} | อัตราแลกเปลี่ยน: 1 USD = ฿${usdThbRate.toFixed(
-          2
-        )} THB | สถานะนำเงินกลับไทย: ${
+        `ปีภาษี: พ.ศ. ${selectedYear + 543} (ค.ศ. ${selectedYear}) | วันที่จัดทำ: ${exportedAtStr} | ${fxMeta}${dividendEvidence} | สถานะนำเงินกลับไทย: ${
           repatriated ? 'นำเงินกลับไทยแล้ว' : 'ยังไม่นำเงินกลับไทย'
         }${userName ? ` | ผู้เสียภาษี: ${userName}` : ''}`
       ),
@@ -449,9 +449,7 @@ export async function exportTaxReportToExcel(
     s2.push([makeTitleCell(`รายงานรายละเอียดเงินปันผลรับสะสม (Dividends Statement) - ปีภาษี ${selectedYear}`)])
     s2.push([
       makeMetaCell(
-        `วันที่จัดทำ: ${exportedAtStr} | อัตราแลกเปลี่ยนอ้างอิง: 1 USD = ฿${usdThbRate.toFixed(
-          2
-        )} THB | รายการทั้งหมด: ${report.dividends.items.length} รายการ`
+        `วันที่จัดทำ: ${exportedAtStr} | ${fxMeta}${dividendEvidence} | รายการทั้งหมด: ${report.dividends.items.length} รายการ`
       ),
     ])
     s2.push([makeBlankCell()])
@@ -473,7 +471,9 @@ export async function exportTaxReportToExcel(
       makeThCell('ภาษีหัก [฿ THB]', 'right'),
       makeThCell('ปันผลสุทธิ [฿ THB]', 'right'),
       makeThCell('อัตราแลกเปลี่ยน', 'right'),
-      makeThCell('สิทธิประโยชน์ทางภาษี / หมายเหตุ', 'left'),
+      makeThCell('ค่าธรรมเนียม [สกุลเดิม]', 'right'),
+      makeThCell('ค่าธรรมเนียม [฿ THB]', 'right'),
+      makeThCell('หมายเหตุ', 'left'),
     ])
 
     let sumGrossUSD = 0
@@ -487,11 +487,11 @@ export async function exportTaxReportToExcel(
       const isUSD = item.currency === 'USD'
       const grossNative = item.amount
       const taxNative = item.taxWithheld
-      const netNative = grossNative - taxNative
+      const netNative = item.netAmount
 
       const grossTHB = item.amountTHB ?? (isUSD ? grossNative * usdThbRate : grossNative)
       const taxTHB = item.taxWithheldTHB ?? (isUSD ? taxNative * usdThbRate : taxNative)
-      const netTHB = grossTHB - taxTHB
+      const netTHB = item.netAmountTHB
 
       if (isUSD) {
         sumGrossUSD += grossNative
@@ -503,9 +503,7 @@ export async function exportTaxReportToExcel(
       sumNetTHB += netTHB
 
       const taxRate = grossNative > 0 ? (taxNative / grossNative) * 100 : 0
-      const taxNote = isUSD
-        ? 'ภาษีต่างประเทศตามบันทึก · ตรวจสิทธิเครดิต'
-        : 'หัก ณ ที่จ่าย 10% (ขอเครดิตภาษี ม.47 ทวิ หรือ Final Tax)'
+      const taxNote = item.netOnly ? 'ทราบเฉพาะยอดสุทธิที่รับจริง' : 'ภาษีและค่าธรรมเนียมตามรายการที่บันทึก'
 
       s2.push([
         makeTextCell(String(index + 1), index, 'center'),
@@ -515,17 +513,19 @@ export async function exportTaxReportToExcel(
         makeTextCell(item.market || (isUSD ? 'US' : 'TH'), index, 'center'),
         makeTextCell(item.currency || 'USD', index, 'center'),
         makeTextCell(item.accountName || 'บัญชีหลัก', index, 'left'),
-        makeNumCell(grossNative, index, isUSD ? '$#,##0.00' : '฿#,##0.00'),
-        makeNumCell(taxNative, index, isUSD ? '$#,##0.00' : '฿#,##0.00'),
+        item.netOnly ? makeBlankCell() : makeNumCell(grossNative, index, isUSD ? '$#,##0.00' : '฿#,##0.00'),
+        item.netOnly ? makeBlankCell() : makeNumCell(taxNative, index, isUSD ? '$#,##0.00' : '฿#,##0.00'),
         makeNumCell(netNative, index, isUSD ? '$#,##0.00' : '฿#,##0.00', {
           bold: true,
           colorRgb: C.emeraldText,
         }),
-        makePctCell(taxRate, index),
-        makeNumCell(grossTHB, index, '฿#,##0.00'),
-        makeNumCell(taxTHB, index, '฿#,##0.00'),
+        item.netOnly ? makeBlankCell() : makePctCell(taxRate, index),
+        item.netOnly ? makeBlankCell() : makeNumCell(grossTHB, index, '฿#,##0.00'),
+        item.netOnly ? makeBlankCell() : makeNumCell(taxTHB, index, '฿#,##0.00'),
         makeNumCell(netTHB, index, '฿#,##0.00', { bold: true }),
         makeNumCell(isUSD ? usdThbRate : 1.0, index, '#,##0.00'),
+        item.netOnly ? makeBlankCell() : makeNumCell(item.fee, index, isUSD ? '$#,##0.00' : '฿#,##0.00'),
+        item.netOnly ? makeBlankCell() : makeNumCell(item.feeTHB, index, '฿#,##0.00'),
         makeTextCell(taxNote, index, 'left'),
       ])
     })
@@ -547,7 +547,9 @@ export async function exportTaxReportToExcel(
       makeTotalCell(sumTaxTHB, 'number', '฿#,##0.00'),
       makeTotalCell(sumNetTHB, 'number', '฿#,##0.00'),
       makeTotalCell('-', 'text', '', 'center'),
-      makeTotalCell('ยอดรวมเงินปันผลสุทธิเพื่อการยื่นภาษี', 'text', '', 'left'),
+      makeTotalCell('', 'text', '', 'left'),
+      makeTotalCell('', 'text', '', 'left'),
+      makeTotalCell(report.dividends.netOnlyCount ? 'ยอดก่อนหักและภาษีรวมเฉพาะรายการที่มีข้อมูล' : 'รวมยอดรับจริง', 'text', '', 'left'),
     ])
 
     const wsDiv = XLSX.utils.aoa_to_sheet(s2)
@@ -569,9 +571,7 @@ export async function exportTaxReportToExcel(
     ])
     s3.push([
       makeMetaCell(
-        `เกณฑ์คำนวณ: First-In, First-Out (FIFO) | อัตราแลกเปลี่ยน: 1 USD = ฿${usdThbRate.toFixed(
-          2
-        )} THB | สถานะที่ระบุ: ${taxAssessment.label}`
+        `เกณฑ์คำนวณ: First-In, First-Out (FIFO) | ${fxMeta} | สถานะที่ระบุ: ${taxAssessment.label}`
       ),
     ])
     s3.push([makeBlankCell()])
@@ -840,6 +840,29 @@ export async function exportTaxReportToExcel(
   // =========================================================================
   // SHEET 5: 📜 คำแนะนำ AI และกฎหมายภาษี (AI Advice & Tax Code)
   // =========================================================================
+  const incompleteSales = (report.incompleteSales ?? []).filter(sale =>
+    includeSummary || (sale.market === 'TH' || sale.assetType === 'gold' ? includeThai : includeForeign))
+  if (incompleteSales.length) {
+    const rows = [
+      [makeTitleCell('รายการขายที่ต้นทุนไม่ครบ')],
+      [makeMetaCell('ยอดกำไรและต้นทุนในรายงานรวมเฉพาะรายการที่จับคู่ได้ครบ')],
+      ['วันที่ขาย', 'สินทรัพย์', 'บัญชี', 'จำนวนขาย', 'จำนวนที่ขาดต้นทุน', 'ยอดขายสุทธิ', 'สกุลเงิน'].map(label => makeThCell(label)),
+      ...incompleteSales.map((sale, index) => [
+        makeTextCell(new Date(sale.sellDate).toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok' }), index),
+        makeTextCell(sale.ticker, index),
+        makeTextCell(sale.accountName ?? '', index),
+        makeNumCell(sale.quantity, index, '#,##0.#########'),
+        makeNumCell(sale.unmatchedQuantity, index, '#,##0.#########'),
+        makeNumCell(sale.sellProceeds, index),
+        makeTextCell(sale.currency, index),
+      ]),
+    ]
+    const sheet = XLSX.utils.aoa_to_sheet(rows)
+    sheet['!merges'] = [0, 1].map(r => ({ s: { r, c: 0 }, e: { r, c: 6 } }))
+    sheet['!cols'] = [16, 14, 28, 16, 23, 18, 12].map(wch => ({ wch }))
+    XLSX.utils.book_append_sheet(wb, sheet, 'รายการที่ขาดต้นทุน')
+  }
+
   if (includeAiAdvice) {
     const s5: any[][] = []
 

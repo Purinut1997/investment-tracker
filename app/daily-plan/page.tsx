@@ -2,10 +2,11 @@
 
 import Link from 'next/link'
 import { buildCopilotDeepLink } from '@/lib/ai/quick-questions'
+import type { DailyBriefFreshness } from '@/lib/ai/daily-brief-freshness'
 import { AdvisorPlanPanel } from '@/components/advisor/AdvisorPlanPanel'
 
-import React, { useState, useEffect, useMemo } from 'react'
-import useSWR from 'swr'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
+import useSWR, { useSWRConfig } from 'swr'
 import { AppShell } from '@/components/AppShell'
 import { PageHeader } from '@/components/PageHeader'
 import { QuickAddModal } from '@/components/QuickAddModal'
@@ -159,11 +160,13 @@ interface DailyPlanApiResponse {
     targetActions: TargetAction[]
     updatedAt: string | null
   }
+  portfolioKey?: string | null
   aiBriefing: {
     text: string
     modelUsed: string
     updatedAt: string
     asOf?: string | null
+    freshness: DailyBriefFreshness
   } | null
   lastUpdated: string
 }
@@ -237,7 +240,7 @@ export default function DailyPlanPage() {
 
   // Local state for interactive editing
   const [marketBias, setMarketBias] = useState<'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'VOLATILE'>('NEUTRAL')
-  const [notes, setNotes] = useState('')
+  const [notesDrafts, setNotesDrafts] = useState<Record<string, string>>({})
   const [checklist, setChecklist] = useState<ChecklistItem[]>([])
   const [targetActions, setTargetActions] = useState<TargetAction[]>([])
   const [newChecklistText, setNewChecklistText] = useState('')
@@ -255,20 +258,24 @@ export default function DailyPlanPage() {
   // Save & AI Status
   const [savingPlan, setSavingPlan] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
-  const [saveError, setSaveError] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const saveInFlight = useRef(false)
   const [generatingAi, setGeneratingAi] = useState(false)
   const [aiError, setAiError] = useState<string | null>(null)
 
   const apiUrl = `/api/daily-plan?date=${selectedDate}`
+  const { mutate: updatePlanCache } = useSWRConfig()
   const { data, error, isLoading, mutate: revalidatePlan } = useSWR<DailyPlanApiResponse>(apiUrl, fetcher, {
     revalidateOnFocus: false,
   })
+
+  const notes = notesDrafts[selectedDate] ?? data?.plan.notes ?? ''
+  const setNotes = (value: string) => setNotesDrafts(previous => ({ ...previous, [selectedDate]: value }))
 
   // Sync server data to local state
   useEffect(() => {
     if (data?.plan) {
       setMarketBias(data.plan.marketBias || data.marketOverview?.regime?.type || 'NEUTRAL')
-      setNotes(data.plan.notes || '')
       setChecklist(data.plan.checklist || [])
       setTargetActions(data.plan.targetActions || [])
     }
@@ -281,29 +288,44 @@ export default function DailyPlanPage() {
     customActions?: TargetAction[],
     customNotes?: string
   ) => {
+    if (saveInFlight.current || !data?.plan) return false
+    saveInFlight.current = true
     setSavingPlan(true)
     setSaveSuccess(false)
-    setSaveError(false)
+    setSaveError(null)
+    const changes = {
+      marketBias: customBias,
+      checklist: customChecklist,
+      targetActions: customActions,
+      notes: customNotes ?? (customBias === undefined && !customChecklist && !customActions ? notes : undefined),
+    }
     try {
       const res = await fetch('/api/daily-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          planDate: selectedDate,
-          marketBias: customBias ?? marketBias,
-          notes: customNotes ?? notes,
-          checklist: customChecklist ?? checklist,
-          targetActions: customActions ?? targetActions,
-        }),
+        body: JSON.stringify({ planDate: selectedDate, expectedUpdatedAt: data.plan.updatedAt, ...changes }),
       })
-      if (!res.ok) throw new Error('Failed to save plan')
+      const result = await res.json()
+      if (!res.ok) throw new Error(result.error || 'บันทึกแผนไม่สำเร็จ')
+      await updatePlanCache<DailyPlanApiResponse>(apiUrl, current => current ? { ...current, plan: { ...current.plan, ...result.plan } } : current, {
+        revalidate: false,
+      })
+      if (changes.notes !== undefined) {
+        setNotesDrafts(previous => {
+          if (previous[selectedDate] !== changes.notes) return previous
+          const next = { ...previous }
+          delete next[selectedDate]
+          return next
+        })
+      }
       setSaveSuccess(true)
       setTimeout(() => setSaveSuccess(false), 3000)
-      revalidatePlan()
-    } catch (err: any) {
-      setSaveError(true)
-      console.error('Save daily plan error:', err)
+      return true
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'บันทึกแผนไม่สำเร็จ')
+      return false
     } finally {
+      saveInFlight.current = false
       setSavingPlan(false)
     }
   }
@@ -322,7 +344,6 @@ export default function DailyPlanPage() {
     const updated = checklist.map((item) =>
       item.id === id ? { ...item, done: forceDone !== undefined ? forceDone : !item.done } : item
     )
-    setChecklist(updated)
     handleSavePlan(undefined, updated)
   }
 
@@ -337,9 +358,7 @@ export default function DailyPlanPage() {
       category: 'action',
     }
     const updated = [...checklist, newItem]
-    setChecklist(updated)
-    setNewChecklistText('')
-    handleSavePlan(undefined, updated)
+    void handleSavePlan(undefined, updated).then(saved => { if (saved) setNewChecklistText('') })
   }
 
   // Add checklist item directly from AI Recommendation
@@ -353,14 +372,12 @@ export default function DailyPlanPage() {
       category: 'action',
     }
     const updated = [...checklist, newItem]
-    setChecklist(updated)
     handleSavePlan(undefined, updated)
   }
 
   // Delete checklist item
   const handleDeleteChecklist = (id: string) => {
     const updated = checklist.filter((item) => item.id !== id)
-    setChecklist(updated)
     handleSavePlan(undefined, updated)
   }
 
@@ -376,7 +393,6 @@ export default function DailyPlanPage() {
       status: 'PENDING',
     }
     const updated = [...targetActions, newAction]
-    setTargetActions(updated)
     handleSavePlan(undefined, undefined, updated)
   }
 
@@ -393,24 +409,23 @@ export default function DailyPlanPage() {
       status: 'PENDING',
     }
     const updated = [...targetActions, newAction]
-    setTargetActions(updated)
-    setNewTicker('')
-    setNewTargetPrice('')
-    setNewActionNote('')
-    handleSavePlan(undefined, undefined, updated)
+    void handleSavePlan(undefined, undefined, updated).then(saved => {
+      if (!saved) return
+      setNewTicker('')
+      setNewTargetPrice('')
+      setNewActionNote('')
+    })
   }
 
   // Toggle Action Status
   const handleToggleActionStatus = (id: string, status: 'PENDING' | 'EXECUTED' | 'CANCELLED') => {
     const updated = targetActions.map((a) => (a.id === id ? { ...a, status } : a))
-    setTargetActions(updated)
     handleSavePlan(undefined, undefined, updated)
   }
 
   // Delete Action
   const handleDeleteAction = (id: string) => {
     const updated = targetActions.filter((a) => a.id !== id)
-    setTargetActions(updated)
     handleSavePlan(undefined, undefined, updated)
   }
 
@@ -432,6 +447,7 @@ export default function DailyPlanPage() {
           baseCurrency: data.baseCurrency,
           forceRefresh: true,
           requestId: crypto.randomUUID(),
+          portfolioKey: data.portfolioKey,
         }),
       })
       const result = await res.json()
@@ -575,7 +591,7 @@ export default function DailyPlanPage() {
             </div>
           </section>
 
-          {saveError && <p role="alert" className="text-sm text-amber-200">บันทึกแผนไม่สำเร็จ <button type="button" disabled={savingPlan} onClick={() => void handleSavePlan()} className="min-h-11 underline">ลองบันทึกอีกครั้ง</button></p>}
+          {saveError && <p role="alert" className="text-sm text-amber-200">{saveError} <button type="button" disabled={savingPlan} onClick={() => void revalidatePlan()} className="min-h-11 underline">โหลดแผนล่าสุด</button></p>}
         {/* SECTION 4: TODAY'S EXECUTION PLAN & INTERACTIVE CHECKLIST */}
         <div id="daily-checklist" className="scroll-mt-32 grid grid-cols-1 lg:grid-cols-12 gap-8">
           {/* Left Column: Interactive Daily Checklist */}
@@ -727,7 +743,6 @@ export default function DailyPlanPage() {
                       <button
                         key={b}
                         onClick={() => {
-                          setMarketBias(b)
                           handleSavePlan(b)
                         }}
                         className={`px-3 py-1.5 rounded-xl font-bold transition-all ${
@@ -933,7 +948,11 @@ export default function DailyPlanPage() {
         </div>
           {currentData.isToday && <AdvisorPlanPanel />}
           <details className="rounded-2xl border border-white/10 bg-slate-900/80">
-            <summary className="cursor-pointer px-4 py-4 font-semibold text-white">บทวิเคราะห์และเหตุผลจาก AI</summary>
+            <summary className="cursor-pointer px-4 py-4 font-semibold text-white">
+              บทวิเคราะห์และเหตุผลจาก AI
+              {(data?.aiBriefing?.freshness === 'stale' || data?.aiBriefing?.freshness === 'unverified') &&
+                <span className="ml-2 text-sm text-amber-200">ควรอัปเดตสรุป</span>}
+            </summary>
             <div className="px-2 pb-3 sm:px-4">
         {/* SECTION 2: AI MARKET STRATEGIST BENTO VIEWER */}
         <AiBriefViewer
@@ -941,6 +960,7 @@ export default function DailyPlanPage() {
           modelUsed={data?.aiBriefing?.modelUsed}
           updatedAt={data?.aiBriefing?.updatedAt}
           asOf={data?.aiBriefing?.asOf}
+          freshness={data?.aiBriefing?.freshness}
           isHistorical={selectedDate !== todayStr}
           isGenerating={generatingAi}
           error={aiError}

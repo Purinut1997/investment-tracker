@@ -175,6 +175,9 @@ model Transaction {
   fee           Decimal         @default(0)
   taxWithheld   Decimal         @default(0)
   totalAmount   Decimal
+  dividendGrossAmount Decimal?
+  dividendNetOnly Boolean @default(false)
+  brokerReference String?
   cashDeltaApplied Decimal?
   cashSyncEnabled Boolean @default(false)
   note          String?
@@ -186,6 +189,7 @@ model Transaction {
   asset        Asset                    @relation(fields: [assetId], references: [id])
   editHistory  TransactionEditHistory[]
 
+  @@unique([accountId, assetId, brokerReference])
   @@index([userId, txnDate])
   @@index([userId, assetId])
 }

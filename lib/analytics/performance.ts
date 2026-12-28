@@ -6,6 +6,7 @@
 
 import { prisma } from '@/lib/prisma'
 import { getExchangeRate } from '../market-data/frankfurter'
+import { LEGACY_THAI_GOLD_PROVIDER } from '../market-data/gold'
 import {
   StockSplitEvent,
   getSplitMultiplier,
@@ -126,6 +127,7 @@ export async function calculatePortfolioPerformance(
           where: {
             assetId: { in: distinctAssetIds },
             closePrice: { gt: 0 },
+            sourceProvider: { not: LEGACY_THAI_GOLD_PROVIDER },
           },
           orderBy: { priceDate: 'asc' },
           select: { assetId: true, priceDate: true, closePrice: true },

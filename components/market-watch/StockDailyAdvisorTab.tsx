@@ -511,7 +511,9 @@ export function StockDailyAdvisorTab({ symbol, market }: StockDailyAdvisorTabPro
               <span className="text-[#9AA4B2] block font-sans">คาดการณ์ XD ถัดไป</span>
               <span className="font-bold text-[#F4F6F8] font-sans">
                 {snap.forward.nextXdDate
-                  ? `${snap.forward.nextXdDate} (~${snap.forward.nextXdDays} วัน)`
+                  ? snap.forward.nextXdDays !== null && snap.forward.nextXdDays > 0
+                    ? `${snap.forward.nextXdDate} (อีก ~${snap.forward.nextXdDays} วัน)`
+                    : `${snap.forward.nextXdDate} (ใกล้ประกาศรอบใหม่)`
                   : 'ไม่มีปันผล'}
               </span>
             </div>
@@ -556,9 +558,17 @@ export function StockDailyAdvisorTab({ symbol, market }: StockDailyAdvisorTabPro
                 {formatPrice(quant.priceZones.avgCost, currSym)}
               </strong>{' '}
               (
-              {quant.priceZones.breakevenGainPct > 0
-                ? `ต้องขึ้น +${quant.priceZones.breakevenGainPct.toFixed(1)}% เพื่อเท่าทุน`
-                : `สูงกว่าทุน ${Math.abs(quant.priceZones.breakevenGainPct).toFixed(1)}%`}
+              {quant.priceZones.breakevenGainPct > 0 ? (
+                `ต้องขึ้น +${quant.priceZones.breakevenGainPct.toFixed(1)}% เพื่อเท่าทุน`
+              ) : (() => {
+                const aboveCostPct =
+                  quant.priceZones.avgCost > 0
+                    ? ((quant.priceZones.currentPrice - quant.priceZones.avgCost) /
+                        quant.priceZones.avgCost) *
+                      100
+                    : 0
+                return aboveCostPct > 0.05 ? `สูงกว่าทุน +${aboveCostPct.toFixed(1)}%` : 'เท่าทุน'
+              })()}
               )
             </span>
           )}

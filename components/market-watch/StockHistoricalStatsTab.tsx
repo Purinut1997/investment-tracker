@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   Calendar,
   DollarSign,
@@ -24,10 +24,11 @@ import {
   TrendingDown,
 } from 'lucide-react'
 import {
-  HistoricalStockStats,
-  UserPositionStats,
-  EstimatedNextPayout,
-  DividendSafety,
+  dividendPaymentsPerYear,
+  type HistoricalStockStats,
+  type UserPositionStats,
+  type EstimatedNextPayout,
+  type DividendSafety,
 } from '@/lib/market-data/historical-stats'
 
 interface StockHistoricalStatsTabProps {
@@ -58,8 +59,15 @@ export function StockHistoricalStatsTab({
 }: StockHistoricalStatsTabProps) {
   // Interactive Simulator State
   const defaultSim =
-    userPosition && userPosition.shares > 0 ? Math.round(userPosition.shares) : 100
+    userPosition && userPosition.shares > 0 ? Math.max(1, Math.round(userPosition.shares)) : 100
   const [simShares, setSimShares] = useState<number>(defaultSim)
+
+  useEffect(() => {
+    setSimShares(defaultSim)
+  }, [symbol, defaultSim])
+
+  const formatDivPerShare = (amt: number) =>
+    amt > 0 && amt < 1 ? amt.toFixed(4).replace(/(\.\d{2,}?)0+$/, '$1') : amt.toFixed(2)
 
   if (!stats) {
     return (
@@ -104,14 +112,7 @@ export function StockHistoricalStatsTab({
     dividends.frequencyLabel.match(/\((.*?)\)/)?.[1] ||
     ''
 
-  const periodDiv =
-    dividends.frequency === 'Monthly'
-      ? 12
-      : dividends.frequency === 'Quarterly'
-      ? 4
-      : dividends.frequency === 'Semi-Annual'
-      ? 2
-      : 1
+  const periodDiv = dividendPaymentsPerYear[dividends.frequency] ?? 1
 
   // Resolve user position stats (either from server payload or calculated client-side from props)
   const resolvedUserPosition: UserPositionStats | null = (() => {
@@ -188,7 +189,7 @@ export function StockHistoricalStatsTab({
               {hasDividends ? (
                 <>
                   {currencySymbol}
-                  {dividends.ttmDividends.toFixed(2)}
+                  {formatDivPerShare(dividends.ttmDividends)}
                 </>
               ) : (
                 '0.00'
@@ -254,7 +255,7 @@ export function StockHistoricalStatsTab({
               {dividends.latestPayout ? (
                 <>
                   {currencySymbol}
-                  {dividends.latestPayout.amount.toFixed(2)}
+                  {formatDivPerShare(dividends.latestPayout.amount)}
                 </>
               ) : (
                 '--'
@@ -344,7 +345,7 @@ export function StockHistoricalStatsTab({
                   </span>
                   <span className="text-xs text-emerald-400 font-mono font-semibold">
                     ~{currencySymbol}
-                    {estimatedNextPayout.estimatedAmount.toFixed(2)}/หุ้น
+                    {formatDivPerShare(estimatedNextPayout.estimatedAmount)}/หุ้น
                   </span>
                 </div>
               </div>
@@ -407,8 +408,9 @@ export function StockHistoricalStatsTab({
                 Capital Gain:{' '}
                 {resolvedUserPosition.unrealizedGain >= 0 ? '+' : ''}
                 {resolvedUserPosition.unrealizedGainPercent.toFixed(1)}% (
+                {resolvedUserPosition.unrealizedGain >= 0 ? '+' : '-'}
                 {currencySymbol}
-                {resolvedUserPosition.unrealizedGain.toLocaleString()})
+                {Math.abs(resolvedUserPosition.unrealizedGain).toLocaleString()})
               </span>
             )}
           </div>
@@ -431,9 +433,13 @@ export function StockHistoricalStatsTab({
                 )}
               </div>
               <p className="text-[11px] text-slate-400 font-medium">
-                {resolvedUserPosition.yocDifference >= 0
+                {!hasDividends || ttmYield === null
+                  ? 'ไม่มีเงินปันผลในช่วง 12 เดือนล่าสุด'
+                  : resolvedUserPosition.yocDifference > 0
                   ? `สูงกว่า Market Yield ปัจจุบัน (${ttmYield}%) เพราะต้นทุนคุณต่ำกว่า`
-                  : `Yield อิงจากราคาต้นทุนซื้อเฉลี่ยของคุณ`}
+                  : resolvedUserPosition.yocDifference < 0
+                  ? `ต่ำกว่า Market Yield ปัจจุบัน (${ttmYield}%) เพราะต้นทุนสูงกว่าราคาตลาด`
+                  : `ใกล้เคียง Market Yield ปัจจุบัน (${ttmYield}%)`}
               </p>
             </div>
 
@@ -521,7 +527,7 @@ export function StockHistoricalStatsTab({
               </div>
 
               <div className="text-xl sm:text-2xl font-bold font-mono text-white">
-                {safety.payoutRatio !== null ? `${safety.payoutRatio}%` : 'ดัชนี ETF'}
+                {safety.payoutRatio !== null && safety.payoutRatio > 0 ? `${safety.payoutRatio}%` : 'N/A'}
               </div>
 
               <p className="text-xs text-slate-400 leading-relaxed font-normal">
@@ -552,28 +558,37 @@ export function StockHistoricalStatsTab({
             </div>
 
             {/* 3. Dividend CAGR (Growth Rate) */}
-            <div className="p-3.5 rounded-xl bg-[#0F1218] border border-white/[0.06] space-y-2 hover:border-white/[0.12] transition-colors">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-slate-300 font-semibold">
-                  อัตราเติบโตทบต้น (CAGR)
-                </span>
-                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                  {safety.cagr5Y !== null ? '5 ปีย้อนหลัง' : '3 ปีย้อนหลัง'}
-                </span>
-              </div>
+            {(() => {
+              const activeCagr = safety.cagr5Y ?? safety.cagr3Y
+              return (
+                <div className="p-3.5 rounded-xl bg-[#0F1218] border border-white/[0.06] space-y-2 hover:border-white/[0.12] transition-colors">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-slate-300 font-semibold">
+                      อัตราเติบโตทบต้น (CAGR)
+                    </span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                      {safety.cagr5Y !== null ? '5 ปีย้อนหลัง' : '3 ปีย้อนหลัง'}
+                    </span>
+                  </div>
 
-              <div className="text-xl sm:text-2xl font-bold font-mono text-emerald-400">
-                {safety.cagr5Y !== null
-                  ? `+${safety.cagr5Y}% / ปี`
-                  : safety.cagr3Y !== null
-                  ? `+${safety.cagr3Y}% / ปี`
-                  : 'จ่ายสม่ำเสมอ'}
-              </div>
+                  <div
+                    className={`text-xl sm:text-2xl font-bold font-mono ${
+                      activeCagr !== null && activeCagr < 0 ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  >
+                    {activeCagr !== null
+                      ? `${activeCagr > 0 ? '+' : ''}${activeCagr}% / ปี`
+                      : 'จ่ายสม่ำเสมอ'}
+                  </div>
 
-              <p className="text-xs text-slate-400 leading-relaxed font-normal">
-                เงินปันผลมีอัตราเพิ่มขึ้นทบต้น ช่วยสร้างผลตอบแทนชนะเงินเฟ้อระยะยาว
-              </p>
-            </div>
+                  <p className="text-xs text-slate-400 leading-relaxed font-normal">
+                    {activeCagr !== null && activeCagr < 0
+                      ? 'เงินปันผลเฉลี่ยย้อนหลังมีแนวโน้มลดลง ควรติดตามงบการเงินและกระแสเงินสดอย่างใกล้ชิด'
+                      : 'เงินปันผลมีอัตราเพิ่มขึ้นทบต้น ช่วยสร้างผลตอบแทนชนะเงินเฟ้อระยะยาว'}
+                  </p>
+                </div>
+              )
+            })()}
           </div>
         </div>
       )}
@@ -813,7 +828,7 @@ export function StockHistoricalStatsTab({
 
                       <span className="font-mono font-extrabold text-emerald-400 text-sm sm:text-base">
                         {currencySymbol}
-                        {yrData.totalAmount.toFixed(2)}
+                        {formatDivPerShare(yrData.totalAmount)}
                       </span>
                     </div>
                   </div>

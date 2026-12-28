@@ -39,6 +39,7 @@ export interface CallGeminiOptions {
   responseMimeType?: 'application/json' | 'text/plain'
   validateJson?: (value: unknown) => boolean
   thinkingBudget?: number
+  maxOutputTokens?: number
   enableGoogleSearch?: boolean
   timeoutMs?: number
   skipLog?: boolean
@@ -96,6 +97,7 @@ export async function callGemini({
   responseMimeType,
   validateJson,
   thinkingBudget,
+  maxOutputTokens,
   enableGoogleSearch = false,
   timeoutMs = 28000,
   skipLog = false,
@@ -187,6 +189,7 @@ export async function callGemini({
         if (outputMimeType) {
           generationConfig.responseMimeType = outputMimeType
         }
+        if (maxOutputTokens !== undefined) generationConfig.maxOutputTokens = maxOutputTokens
         if (useThinking && thinking) {
           generationConfig.thinkingConfig = thinking
         }

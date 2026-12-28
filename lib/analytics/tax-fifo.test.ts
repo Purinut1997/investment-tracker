@@ -160,4 +160,45 @@ console.log('🧪 Starting FIFO Tax Calculation Unit Tests...\n')
   console.log('✅ Test 3 Passed: Dividends gross, tax withheld, and net calculated accurately (THB)')
 }
 
+{
+  const purchase: TaxTxnInput = {
+    id: 'partial-buy', assetId: 'example', ticker: 'EXAMPLE', assetName: 'Example',
+    market: 'US', assetType: 'stock', currency: 'USD', txnDate: '2026-05-01T12:00:00Z',
+    txnType: 'BUY', quantity: 2, pricePerUnit: 10, fee: 0, taxWithheld: 0, totalAmount: 20,
+  }
+  const sale: TaxTxnInput = {
+    ...purchase, id: 'partial-sale', txnType: 'SELL', quantity: 3, pricePerUnit: 20, totalAmount: 60,
+    txnDate: '2026-05-02T12:00:00Z',
+  }
+  const incomplete = calculateTaxReportFIFO([purchase, sale], 2026)
+  assert.equal(incomplete.incompleteSales[0]?.unmatchedQuantity, 1)
+  assert.equal(incomplete.incompleteSales[0]?.sellProceeds, 60)
+  assert.equal(incomplete.foreignAndCryptoGains.totalRealizedGainUSD, 0)
+  assert.equal(incomplete.foreignAndCryptoGains.trades.length, 0)
+
+  const missingPurchase = { ...purchase, id: 'historical-buy', txnDate: '2026-04-30T12:00:00Z',
+    quantity: 1, pricePerUnit: 5, totalAmount: 5 }
+  const completed = calculateTaxReportFIFO([sale, purchase, missingPurchase], 2026)
+  assert.equal(completed.incompleteSales.length, 0)
+  assert.equal(completed.foreignAndCryptoGains.totalRealizedGainUSD, 35)
+  console.log('✅ Incomplete sale is reported separately until every unit has a purchase cost')
+}
+
+{
+  const receipt: TaxTxnInput = {
+    id: 'dividend-fee', assetId: 'th-test', ticker: 'TEST', assetName: 'Test',
+    market: 'TH', assetType: 'stock', currency: 'THB', txnDate: '2026-07-02T07:00:00Z',
+    txnType: 'DIVIDEND', quantity: 10, pricePerUnit: 10, fee: 5, taxWithheld: 15, totalAmount: 80,
+  }
+  const netOnly = { ...receipt, id: 'net-only', dividendNetOnly: true, quantity: 0, pricePerUnit: 0,
+    fee: 0, taxWithheld: 0, totalAmount: 30 }
+  const report = calculateTaxReportFIFO([receipt, netOnly], 2026)
+  assert.equal(report.dividends.totalDividendGrossTHB, 100)
+  assert.equal(report.dividends.totalTaxWithheldTHB, 15)
+  assert.equal(report.dividends.totalDividendNetTHB, 110)
+  assert.equal(report.dividends.netOnlyCount, 1)
+  assert.equal(report.dividends.items[0].fee, 5)
+  assert.equal(report.dividends.items[0].netAmount, 80)
+  assert.equal(report.dividends.items[1].taxRatePercent, undefined)
+}
 console.log('\n🎉 ALL FIFO UNIT TESTS PASSED SUCCESSFULLY!')

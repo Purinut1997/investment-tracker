@@ -8,7 +8,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
-import { calculateUserHoldings } from '@/lib/analytics/holdings'
+import { calculateUserHoldings, invalidateUserPortfolioCache } from '@/lib/analytics/holdings'
 import { fetchSingleTickerTechnicalSignal, type TechnicalSignal } from '@/lib/market-data/technical-signals'
 import { resolveMarketQuote } from '@/lib/market-data/resolver'
 import { yahooFinanceProvider } from '@/lib/market-data/yahoo'
@@ -266,7 +266,7 @@ export async function PATCH(req: NextRequest) {
       update: { defaultRiskProfile: serialized },
       create: { userId, defaultRiskProfile: serialized },
     })
-    invalidateUnifiedContextCache(userId)
+    invalidateUserPortfolioCache(userId)
 
     return NextResponse.json({
       success: true,

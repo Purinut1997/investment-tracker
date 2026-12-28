@@ -1,5 +1,7 @@
 import { identifyCopilotPlanIntent as intent } from './advisor-copilot'
 import { dailyPriority, dailyBriefTasks, splitDailyBrief } from './daily-priority'
+import { riskBriefingContextTag } from './risk-briefing-context'
+import { DEFAULT_INVESTMENT_MEMORY } from './outcome-evaluator'
 import assert from 'node:assert/strict'
 import {
   extractTacticalContinuity,
@@ -260,3 +262,20 @@ assert.doesNotMatch(xauWithPolicy, /เกิน\/ชนเพดาน 20%/)
 const incomplete = formatUnifiedContextPrompt({ ...mockCtx, valuationIssues: ['ขาดอัตรา JPY/THB'] }, { focusSymbol: 'XAU' })
 assert.match(incomplete, /ข้อมูลบางส่วน/)
 assert.doesNotMatch(incomplete, /เกิน\/ชนเพดาน 20%/)
+
+async function checkRiskBriefingContext() {
+  const snapshot = {
+    baseCurrency: 'THB', holdings: [], totalCash: 1500, valuationIssues: ['quote', 'fx'],
+    memory: DEFAULT_INVESTMENT_MEMORY, limit: { percent: 20, basis: 'totalPortfolio' as const }, preset: null,
+  }
+  const current = await riskBriefingContextTag(snapshot)
+  assert.equal(await riskBriefingContextTag({ ...snapshot, valuationIssues: ['fx', 'quote'] }), current)
+  assert.notEqual(await riskBriefingContextTag({ ...snapshot, totalCash: 1400 }), current)
+  assert.notEqual(await riskBriefingContextTag({ ...snapshot, limit: { ...snapshot.limit, percent: 19 } }), current)
+  assert.notEqual(await riskBriefingContextTag({ ...snapshot, valuationIssues: [] }), current)
+}
+
+void checkRiskBriefingContext().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+})

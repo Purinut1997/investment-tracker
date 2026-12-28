@@ -489,11 +489,21 @@ async function assembleDailyStockContext(
   const trailingPe =
     finnhubMetric?.metric?.peBasicExclExtraItemsTTM ?? ySummary?.pe ?? null
   const forwardPe = ySummary?.forwardPe ?? null
+  const pickPositiveYield = (v: unknown): number | null => {
+    const n = Number(v)
+    return v !== null && v !== undefined && Number.isFinite(n) && n > 0 ? n : null
+  }
+  const pickFiniteYield = (v: unknown): number | null => {
+    const n = Number(v)
+    return v !== null && v !== undefined && Number.isFinite(n) ? n : null
+  }
   const dividendYield =
-    finnhubMetric?.metric?.dividendYieldIndicatedAnnual ??
-    ySummary?.dividendYield ??
-    historicalStats?.dividends?.ttmYield ??
-    null
+    pickPositiveYield(finnhubMetric?.metric?.dividendYieldIndicatedAnnual) ??
+    pickPositiveYield(ySummary?.dividendYield) ??
+    pickPositiveYield(historicalStats?.dividends?.ttmYield) ??
+    pickFiniteYield(finnhubMetric?.metric?.dividendYieldIndicatedAnnual) ??
+    pickFiniteYield(ySummary?.dividendYield) ??
+    pickFiniteYield(historicalStats?.dividends?.ttmYield)
   const revenueGrowth = ySummary?.revenueGrowth ?? null
   const debtToEquity = ySummary?.debtToEquity ?? null
 

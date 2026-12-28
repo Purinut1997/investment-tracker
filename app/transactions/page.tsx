@@ -53,6 +53,9 @@ export default function TransactionsPage() {
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [selectedAccount, setSelectedAccount] = useState('')
   const [selectedType, setSelectedType] = useState('')
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('type') === 'DIVIDEND') setSelectedType('DIVIDEND')
+  }, [])
   const [quickAddOpen, setQuickAddOpen] = useState(false)
   const [selectedStock, setSelectedStock] = useState<{
     symbol: string
@@ -186,6 +189,7 @@ export default function TransactionsPage() {
       setSelectedTxnIds((prev) => prev.filter((item) => item !== id))
       mutate((key) => typeof key === 'string' && key.startsWith('/api/transactions'))
       mutate('/api/portfolio/summary')
+      mutate('/api/daily-plan/latest-brief')
       mutate('/api/accounts')
     } catch (err: any) {
       alert(err.message || 'ลบรายการไม่สำเร็จ')
@@ -212,6 +216,7 @@ export default function TransactionsPage() {
       setSelectedTxnIds([])
       mutate((key) => typeof key === 'string' && key.startsWith('/api/transactions'))
       mutate('/api/portfolio/summary')
+      mutate('/api/daily-plan/latest-brief')
       mutate('/api/accounts')
 
       setStatusModal({
@@ -811,6 +816,7 @@ export default function TransactionsPage() {
           onSuccess={() => {
             mutate(`/api/transactions?${queryParams.toString()}`)
             mutate('/api/portfolio/summary')
+            mutate('/api/daily-plan/latest-brief')
             mutate('/api/accounts')
           }}
         />
@@ -822,6 +828,7 @@ export default function TransactionsPage() {
         onSuccess={() => {
           mutate(`/api/transactions?${queryParams.toString()}`)
           mutate('/api/portfolio/summary')
+          mutate('/api/daily-plan/latest-brief')
         }}
       />
 
@@ -834,6 +841,7 @@ export default function TransactionsPage() {
             setSelectedTxnIds([])
             mutate(`/api/transactions?${queryParams.toString()}`)
             mutate('/api/portfolio/summary')
+            mutate('/api/daily-plan/latest-brief')
             mutate('/api/accounts')
           }}
         />
@@ -869,9 +877,16 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
     autoCloseMs?: number
   } | null>(null)
 
+  const [confirmDividend, setConfirmDividend] = useState(false)
+  const [dividendDuplicate, setDividendDuplicate] = useState(false)
+  const [netOnly, setNetOnly] = useState(Boolean(txn.dividendNetOnly))
+  const dividendDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(txn.txnDate))
   const [form, setForm] = useState({
     txnType: txn.txnType,
-    txnDate: new Date(txn.txnDate).toISOString().split('T')[0],
+    txnDate: txn.txnType === 'DIVIDEND' ? dividendDate : new Date(txn.txnDate).toISOString().split('T')[0],
+    dividendNetAmount: String(txn.totalAmount),
+    dividendGrossAmount: String(txn.dividendGrossAmount ?? (Number(txn.totalAmount) + Number(txn.fee ?? 0) + Number(txn.taxWithheld ?? 0))),
+    brokerReference: txn.brokerReference ?? '',
     quantity: txn.quantity.toString(),
     pricePerUnit: txn.pricePerUnit.toString(),
     fee: (txn.fee ?? 0).toString(),
@@ -895,17 +910,31 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          txnDate: new Date(form.txnDate).toISOString(),
+          txnDate: form.txnType === 'DIVIDEND'
+            ? (form.txnDate === dividendDate ? txn.txnDate : new Date(form.txnDate + 'T00:00:00+07:00').toISOString())
+            : new Date(form.txnDate).toISOString(),
           txnType: form.txnType,
           quantity: parseFloat(form.quantity),
           pricePerUnit: parseFloat(form.pricePerUnit),
-          fee: parseFloat(form.fee) || 0,
-          taxWithheld: parseFloat(form.taxWithheld) || 0,
+          fee: form.txnType === 'DIVIDEND' && netOnly ? 0 : parseFloat(form.fee) || 0,
+          taxWithheld: form.txnType === 'DIVIDEND' && netOnly ? 0 : parseFloat(form.taxWithheld) || 0,
+          ...(form.txnType === 'DIVIDEND' && {
+            brokerReference: form.brokerReference,
+            allowPotentialDuplicate: confirmDividend,
+            ...(netOnly ? { dividendNetAmount: Number(form.dividendNetAmount), quantity: 0, pricePerUnit: 0 }
+              : { dividendGrossAmount: Number(form.dividendGrossAmount) }),
+          }),
           note: form.note || undefined,
         }),
       })
       const result = await res.json()
-      if (!res.ok) throw new Error(result.error || 'บันทึกไม่สำเร็จ')
+      if (!res.ok) {
+        if (result.code === 'POTENTIAL_DIVIDEND_DUPLICATE') {
+          setDividendDuplicate(true)
+          setConfirmDividend(false)
+        }
+        throw new Error(result.error || 'บันทึกไม่สำเร็จ')
+      }
 
       setStatusModal({
         isOpen: true,
@@ -1004,7 +1033,26 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
               />
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-3.5">
+          {form.txnType === 'DIVIDEND' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <label className={labelClass}>ข้อมูลบนสลิป
+                <select aria-label="ข้อมูลบนสลิป" className={inputClass} value={netOnly ? 'net' : 'gross'} onChange={e => setNetOnly(e.target.value === 'net')}>
+                  <option value="gross">ยอดก่อนหักและรายการหัก</option>
+                  <option value="net">ทราบเฉพาะยอดสุทธิ</option>
+                </select>
+              </label>
+              <label className={labelClass}>{netOnly ? 'ยอดสุทธิที่รับจริง' : 'ยอดปันผลก่อนหัก'}
+                <input className={inputClass} type="number" min="0" step="any" required
+                  value={netOnly ? form.dividendNetAmount : form.dividendGrossAmount}
+                  onChange={e => setForm({ ...form, [netOnly ? 'dividendNetAmount' : 'dividendGrossAmount']: e.target.value })} />
+              </label>
+              <label className={labelClass}>เลขอ้างอิงโบรกเกอร์ (ถ้ามี)
+                <input className={inputClass} maxLength={120} value={form.brokerReference}
+                  onChange={e => setForm({ ...form, brokerReference: e.target.value })} />
+              </label>
+            </div>
+          )}
+          {form.txnType !== 'DIVIDEND' && <div className="grid grid-cols-2 gap-3.5">
             <div>
               <label className={labelClass}>จำนวน (QTY)</label>
               <input
@@ -1027,8 +1075,8 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
                 required
               />
             </div>
-          </div>
-          <div className="grid grid-cols-2 gap-3.5">
+          </div>}
+          {(form.txnType !== 'DIVIDEND' || !netOnly) && <div className="grid grid-cols-2 gap-3.5">
             <div>
               <label className={labelClass}>ค่าธรรมเนียม</label>
               <input
@@ -1049,7 +1097,11 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
                 onChange={(e) => setForm({ ...form, taxWithheld: e.target.value })}
               />
             </div>
-          </div>
+          </div>}
+          {dividendDuplicate && <label className="flex gap-2 text-sm text-amber-200">
+            <input type="checkbox" checked={confirmDividend} onChange={e => setConfirmDividend(e.target.checked)} />
+            ตรวจแล้วว่าเป็นปันผลคนละรายการ
+          </label>}
           <div>
             <label className={labelClass}>บันทึกเพิ่มเติม (Note)</label>
             <input
@@ -1334,6 +1386,8 @@ function CsvImportModal({
   const [singleAccountId, setSingleAccountId] = useState(accounts[0]?.id || '')
 
   const [rows, setRows] = useState<any[]>([])
+  const [allowPotentialDuplicate, setAllowPotentialDuplicate] = useState(false)
+  const [potentialDuplicateFound, setPotentialDuplicateFound] = useState(false)
   const [fileName, setFileName] = useState('')
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
@@ -1353,6 +1407,8 @@ function CsvImportModal({
     const file = e.target.files?.[0]
     if (!file) return
     setFileName(file.name)
+    setAllowPotentialDuplicate(false)
+    setPotentialDuplicateFound(false)
     setError('')
 
     Papa.parse(file, {
@@ -1372,6 +1428,9 @@ function CsvImportModal({
           pricePerUnit: (r.pricePerUnit || r.Price || r.price || '0').toString(),
           fee: (r.fee || r.Fee || '0').toString(),
           taxWithheld: (r.taxWithheld || r.TaxWithheld || r.tax || '0').toString(),
+          dividendGrossAmount: r.dividendGrossAmount || r.GrossAmount || r.grossAmount || undefined,
+          dividendNetAmount: r.dividendNetAmount || r.NetAmount || r.netAmount || undefined,
+          brokerReference: r.brokerReference || r.BrokerReference || r.Reference || undefined,
           note: r.note || r.Note || '',
         }))
         setRows(parsedRows)
@@ -1404,6 +1463,7 @@ function CsvImportModal({
           usdAccountId: selectedUsdAccountId,
           thbAccountId: selectedThbAccountId,
           accountId: singleAccountId,
+          allowPotentialDuplicate,
           rows,
         }),
       })
@@ -1412,6 +1472,8 @@ function CsvImportModal({
 
       const rowErrors: string[] = Array.isArray(data.errors) ? data.errors : []
       setError(rowErrors.join('\n'))
+      setPotentialDuplicateFound(rowErrors.some(message => message.includes('พบปันผลยอดเดียวกัน')))
+      setAllowPotentialDuplicate(false)
       setStatusModal({
         isOpen: true,
         type: rowErrors.length ? 'warning' : 'success',
@@ -1421,6 +1483,10 @@ function CsvImportModal({
           { label: 'นำเข้าสำเร็จ', value: `${data.imported} รายการ`, color: 'text-emerald-400' },
           { label: 'หุ้นสหรัฐฯ (USD)', value: `${data.usdCount ?? 0} รายการ`, color: 'text-indigo-400' },
           { label: 'หุ้นไทย (THB)', value: `${data.thbCount ?? 0} รายการ`, color: 'text-emerald-300' },
+          ...(data.coveredByCashSnapshotCount > 0 ? [{
+            label: 'บันทึกเฉพาะประวัติ (มียอดยืนยันแล้ว)',
+            value: `${data.coveredByCashSnapshotCount} รายการ`,
+          }] : []),
           { label: 'ข้ามรายการซ้ำ', value: `${data.skipped ?? 0} รายการ`, color: 'text-amber-400' },
         ],
         autoCloseMs: rowErrors.length ? undefined : 3500,
@@ -1566,13 +1632,17 @@ function CsvImportModal({
             )}
           </div>
 
+          {potentialDuplicateFound && <label className="flex gap-2 text-xs text-amber-200">
+            <input type="checkbox" checked={allowPotentialDuplicate} onChange={event => setAllowPotentialDuplicate(event.target.checked)} />
+            ตรวจไฟล์แล้ว ยืนยันว่าปันผลที่มีคำเตือนเป็นคนละรายการ
+          </label>}
           {/* File Picker */}
           <label className="border-2 border-dashed border-slate-700/80 hover:border-indigo-500/60 rounded-2xl p-7 text-center cursor-pointer transition-colors bg-slate-900/40 block">
             <input type="file" accept=".csv" onChange={handleFileChange} className="hidden" />
             <Upload className="w-7 h-7 text-indigo-400 mx-auto mb-2" />
             <p className="text-xs font-bold text-white">{fileName || 'คลิกเพื่อเลือกไฟล์ CSV จากเครื่องของคุณ'}</p>
             <p className="text-[11px] text-slate-400 font-mono mt-1">
-              รองรับคอลัมน์: Date, Ticker, Type, Quantity, Price, Fee, Note
+              ธุรกรรมทั่วไปใช้ Date, Ticker, Type, Quantity, Price · ปันผลใช้ GrossAmount หรือ NetAmount พร้อม TaxWithheld, Fee, BrokerReference ตามข้อมูลที่มี
             </p>
           </label>
 
@@ -1597,7 +1667,7 @@ function CsvImportModal({
                         <td className="p-2 text-slate-400">{r.txnDate.slice(0, 10)}</td>
                         <td className="p-2 text-white font-bold">{r.ticker}</td>
                         <td className="p-2 text-indigo-400">{r.txnType}</td>
-                        <td className="p-2 text-right text-slate-300">{r.quantity}</td>
+                        <td className="p-2 text-right text-slate-300">{r.txnType === 'DIVIDEND' ? (r.dividendNetAmount ?? r.dividendGrossAmount ?? r.quantity) : r.quantity}</td>
                       </tr>
                     ))}
                   </tbody>

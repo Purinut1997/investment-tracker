@@ -535,9 +535,7 @@ export function computeStockRiskAssessment(input: RiskAssessmentInput): StockRis
   const distToS2Pct = pctDiff(s2, currentPrice)
   const distToR1Pct = pctDiff(r1, currentPrice)
   const breakevenGainPct =
-    position && position.avgCost > 0 && currentPrice > 0 && position.avgCost > currentPrice
-      ? Number((((position.avgCost - currentPrice) / currentPrice) * 100).toFixed(2))
-      : position && position.avgCost > 0 && currentPrice > 0
+    position && position.avgCost > 0 && currentPrice > 0
       ? Number((((position.avgCost - currentPrice) / currentPrice) * 100).toFixed(2))
       : null
 

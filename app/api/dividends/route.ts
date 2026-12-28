@@ -9,7 +9,7 @@ import {
   AnalyzedDividendData,
 } from '@/lib/dividends/dividend-analyzer'
 import { syncAssetLivePrice } from '@/lib/market-data/cache-layer'
-import { getExchangeRate } from '@/lib/market-data/frankfurter'
+import { describeValuationRate, getValuationRates } from '@/lib/market-data/frankfurter'
 
 export const maxDuration = 30
 
@@ -29,12 +29,17 @@ export interface PortfolioDividendItem {
   dividendData: AnalyzedDividendData
   userMetrics: {
     estimatedNextPayout: number
-    estimatedNextPayoutBase: number
+    estimatedNextPayoutBase: number | null
     annualEstimatedIncome: number
-    annualEstimatedIncomeBase: number
+    annualEstimatedIncomeBase: number | null
     yieldOnCostPercent: number
     dividendYieldPercent: number
   }
+}
+
+function convertPayout(amount: number, rate: number | null) {
+  if (amount === 0) return 0
+  return rate === null ? null : Number((amount * rate).toFixed(2))
 }
 
 export async function GET(req: NextRequest) {
@@ -62,30 +67,31 @@ export async function GET(req: NextRequest) {
       }
 
       const baseCurrency = userSettings?.baseCurrency ?? 'THB'
-      const [usdThbRate, portfolioResult] = await Promise.all([
-        getExchangeRate('USD', baseCurrency).then((r) => r ?? 35.5),
-        calculateUserHoldings(session.user.id, baseCurrency, false),
-      ])
+      const portfolioResult = await calculateUserHoldings(session.user.id, baseCurrency, false)
 
       const existingHolding = portfolioResult.holdings.find(
         (h) => h.ticker.toUpperCase() === cleanTicker
       )
 
       let userHoldingMetrics = null
+      let valuationIssue: string | null = null
       if (existingHolding) {
-        const fx = existingHolding.currency === 'THB' ? 1 : usdThbRate
+        const currency = analyzed.currency.toUpperCase()
+        const rate = (await getValuationRates([currency], baseCurrency))[currency]
+        const fx = rate?.rate ?? null
         const nextAmt = analyzed.upcomingDividend.estimatedAmount * existingHolding.quantity
         const annualAmt =
           (analyzed.latestDividend?.amount || 0) * analyzed.frequency.timesPerYear * existingHolding.quantity
 
+        if (nextAmt || annualAmt) valuationIssue = describeValuationRate(currency, baseCurrency, rate)
         userHoldingMetrics = {
           quantity: existingHolding.quantity,
           avgCost: existingHolding.avgCost,
           currentValue: existingHolding.currentValue,
           estimatedNextPayout: Number(nextAmt.toFixed(2)),
-          estimatedNextPayoutBase: Number((nextAmt * fx).toFixed(2)),
+          estimatedNextPayoutBase: convertPayout(nextAmt, fx),
           annualEstimatedIncome: Number(annualAmt.toFixed(2)),
-          annualEstimatedIncomeBase: Number((annualAmt * fx).toFixed(2)),
+          annualEstimatedIncomeBase: convertPayout(annualAmt, fx),
           yieldOnCostPercent:
             existingHolding.avgCost > 0
               ? Number(
@@ -102,6 +108,8 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({
         data: analyzed,
         userHolding: userHoldingMetrics,
+        baseCurrency,
+        valuationIssues: valuationIssue ? [valuationIssue] : [],
       })
     }
 
@@ -119,11 +127,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Run FX rate and DB holdings lookup in parallel (pass false so we don't hit Yahoo twice)
-    const [usdThbRate, portfolioResult] = await Promise.all([
-      getExchangeRate('USD', baseCurrency).then((r) => r ?? 35.5),
-      calculateUserHoldings(session.user.id, baseCurrency, false),
-    ])
+    const portfolioResult = await calculateUserHoldings(session.user.id, baseCurrency, false)
 
     const stockHoldings = portfolioResult.holdings.filter((h) => {
       // Filter stocks or ETFs with remaining quantity > 0
@@ -144,36 +148,44 @@ export async function GET(req: NextRequest) {
 
     const results = await Promise.all(analysisPromises)
 
+    const currencies = results.flatMap(({ dividendData }) => dividendData ? [dividendData.currency.toUpperCase()] : [])
+    const rates = await getValuationRates(currencies, baseCurrency)
+    const valuationIssues = new Set<string>()
+    let annualMissingFx = false
+    let nextMissingFx = false
+
     for (const { holding: rawHolding, dividendData } of results) {
       if (!dividendData) continue
 
+      const currency = dividendData.currency.toUpperCase()
+      const quoteMatchesHolding = currency === rawHolding.currency.toUpperCase()
       const livePrice =
-        forceRefresh && dividendData.currentPrice > 0
+        forceRefresh && quoteMatchesHolding && dividendData.currentPrice > 0
           ? dividendData.currentPrice
           : rawHolding.currentPrice > 0
           ? rawHolding.currentPrice
-          : dividendData.currentPrice
+          : quoteMatchesHolding ? dividendData.currentPrice : 0
 
-      if (dividendData.currentPrice > 0 && (forceRefresh || rawHolding.isStale)) {
+      if (quoteMatchesHolding && dividendData.currentPrice > 0 && (forceRefresh || rawHolding.isStale)) {
         void syncAssetLivePrice(rawHolding.assetId, dividendData.currentPrice, 'yahoo')
       }
 
-      const holding = reconcileHoldingPrice(rawHolding, livePrice, usdThbRate)
+      const holding = reconcileHoldingPrice(rawHolding, livePrice)
       const syncedCurrentPrice = holding.currentPrice
       const syncedDividendData: AnalyzedDividendData = {
         ...dividendData,
         currentPrice: syncedCurrentPrice,
       }
 
-      const fxRate = holding.currency === 'THB' ? 1 : usdThbRate
+      const fxRate = rates[currency]?.rate ?? null
       const nextPayoutPerShare = syncedDividendData.upcomingDividend.estimatedAmount || 0
       const estimatedNextPayout = Number((holding.quantity * nextPayoutPerShare).toFixed(2))
-      const estimatedNextPayoutBase = Number((estimatedNextPayout * fxRate).toFixed(2))
+      const estimatedNextPayoutBase = convertPayout(estimatedNextPayout, fxRate)
 
       const annualPerShare =
         (syncedDividendData.latestDividend?.amount || 0) * syncedDividendData.frequency.timesPerYear
       const annualEstimatedIncome = Number((holding.quantity * annualPerShare).toFixed(2))
-      const annualEstimatedIncomeBase = Number((annualEstimatedIncome * fxRate).toFixed(2))
+      const annualEstimatedIncomeBase = convertPayout(annualEstimatedIncome, fxRate)
 
       const yieldOnCostPercent =
         holding.avgCost > 0 ? Number(((annualPerShare / holding.avgCost) * 100).toFixed(2)) : 0
@@ -181,11 +193,17 @@ export async function GET(req: NextRequest) {
       const dividendYieldPercent =
         syncedCurrentPrice > 0 ? Number(((annualPerShare / syncedCurrentPrice) * 100).toFixed(2)) : 0
 
-      totalPortfolioAnnualIncomeBase += annualEstimatedIncomeBase
+      if (annualEstimatedIncome || estimatedNextPayout) {
+        const issue = describeValuationRate(currency, baseCurrency, rates[currency])
+        if (issue) valuationIssues.add(issue)
+      }
+      annualMissingFx ||= annualEstimatedIncomeBase === null
+      totalPortfolioAnnualIncomeBase += annualEstimatedIncomeBase ?? 0
 
       // Only count next payout if it's within 60 days
-      if (syncedDividendData.upcomingDividend.daysRemaining <= 60) {
-        totalNextExpectedPayoutBase += estimatedNextPayoutBase
+      if (syncedDividendData.latestDividend && syncedDividendData.upcomingDividend.daysRemaining >= 0 && syncedDividendData.upcomingDividend.daysRemaining <= 60) {
+        nextMissingFx ||= estimatedNextPayoutBase === null
+        totalNextExpectedPayoutBase += estimatedNextPayoutBase ?? 0
       }
 
       dividendItems.push({
@@ -218,51 +236,32 @@ export async function GET(req: NextRequest) {
       (a, b) => a.dividendData.upcomingDividend.daysRemaining - b.dividendData.upcomingDividend.daysRemaining
     )
 
-    // Calculate portfolio aggregate metrics
-    const totalPortfolioValueBase = portfolioResult.totalValueBase || 1
-    const totalPortfolioCostBase = portfolioResult.totalCostBase || 1
-    const weightedYieldPercent = Number(
-      ((totalPortfolioAnnualIncomeBase / totalPortfolioValueBase) * 100).toFixed(2)
-    )
-    const weightedYieldOnCostPercent = Number(
-      ((totalPortfolioAnnualIncomeBase / totalPortfolioCostBase) * 100).toFixed(2)
-    )
-
-    // Calculate average XD recovery days across portfolio holdings
-    const validRecoverySamples = dividendItems.filter((i) => i.dividendData.xdDropAnalysis.sampleCount > 0)
-    const portfolioAvgRecoveryDays =
-      validRecoverySamples.length > 0
-        ? Number(
-            (
-              validRecoverySamples.reduce((s, i) => s + i.dividendData.xdDropAnalysis.avgRecoveryDays, 0) /
-              validRecoverySamples.length
-            ).toFixed(1)
-          )
-        : 8.5
-
-    const portfolioAvgDropPercent =
-      validRecoverySamples.length > 0
-        ? Number(
-            (
-              validRecoverySamples.reduce((s, i) => s + i.dividendData.xdDropAnalysis.avgDropPercent, 0) /
-              validRecoverySamples.length
-            ).toFixed(2)
-          )
-        : -2.15
+    const payouts = dividendItems.flatMap(item => item.dividendData.payouts)
+    const drops = payouts.flatMap(payout => typeof payout.dropPercent === 'number' && Number.isFinite(payout.dropPercent) ? [payout.dropPercent] : [])
+    const recoveries = payouts.flatMap(payout => typeof payout.recoveryDays === 'number' && Number.isFinite(payout.recoveryDays) ? [payout.recoveryDays] : [])
+    const average = (samples: number[], decimals: number) => samples.length
+      ? Number((samples.reduce((sum, value) => sum + value, 0) / samples.length).toFixed(decimals))
+      : null
 
     const payload = {
       summary: {
-        totalPortfolioAnnualIncomeBase: Number(totalPortfolioAnnualIncomeBase.toFixed(2)),
-        totalNextExpectedPayoutBase: Number(totalNextExpectedPayoutBase.toFixed(2)),
-        weightedYieldPercent,
-        weightedYieldOnCostPercent,
-        portfolioAvgRecoveryDays,
-        portfolioAvgDropPercent,
+        totalPortfolioAnnualIncomeBase: annualMissingFx ? null : Number(totalPortfolioAnnualIncomeBase.toFixed(2)),
+        nextPayoutBasis: 'estimated_xd',
+        totalNextExpectedPayoutBase: nextMissingFx ? null : Number(totalNextExpectedPayoutBase.toFixed(2)),
+        weightedYieldPercent: !annualMissingFx && portfolioResult.totalValueBase > 0
+          ? Number((100 * totalPortfolioAnnualIncomeBase / portfolioResult.totalValueBase).toFixed(2)) : null,
+        weightedYieldOnCostPercent: !annualMissingFx && portfolioResult.totalCostBase > 0
+          ? Number((100 * totalPortfolioAnnualIncomeBase / portfolioResult.totalCostBase).toFixed(2)) : null,
+        portfolioAvgRecoveryDays: average(recoveries, 1),
+        portfolioAvgDropPercent: average(drops, 2),
+        recoverySampleCount: recoveries.length,
+        dropSampleCount: drops.length,
         holdingsCount: dividendItems.length,
         baseCurrency,
-        usdThbRate,
+        usdThbRate: rates.USD?.rate ?? null,
       },
       items: dividendItems,
+      valuationIssues: [...valuationIssues],
     }
 
     setDividendsRouteCache(routeCacheKey, payload)

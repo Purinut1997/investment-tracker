@@ -11,12 +11,8 @@ import { yahooFinanceProvider, invalidateYahooCache } from './yahoo'
 import { finnhubProvider } from './finnhub'
 import { coinGeckoProvider, invalidateCoinGeckoCache } from './coingecko'
 import { stooqProvider } from './stooq'
-import { getExchangeRate } from './frankfurter'
-import {
-  isGoldTicker,
-  isThai965GoldTicker,
-  calculateThai965PricePerBaht,
-} from './gold'
+import { isGoldTicker, isThai965GoldTicker, LEGACY_THAI_GOLD_PROVIDER } from './gold'
+import { fetchGoldMarketData } from './gold-quote'
 import { invalidateTechnicalCache } from './technical-signals'
 import { invalidateResolverCache } from './resolver'
 import { invalidateDividendCache } from '../dividends/dividend-analyzer'
@@ -108,22 +104,15 @@ export async function fetchLiveAssetQuote(
     return coinGeckoProvider.getQuote(asset.ticker, 'CRYPTO', forceRefresh)
   }
   if (isThai965GoldTicker(tickerUpper)) {
-    const [xauYahoo, usdThbRaw] = await Promise.all([
-      yahooFinanceProvider.getQuote('XAU', 'GLOBAL', forceRefresh),
-      getExchangeRate('USD', 'THB').catch(() => 35.5),
-    ])
-    const xauQuote =
-      xauYahoo ?? (await stooqProvider.getQuote('GC.F', 'COMMODITY', forceRefresh))
-    if (xauQuote && xauQuote.price > 0) {
-      const thbPrice = calculateThai965PricePerBaht(xauQuote.price, usdThbRaw ?? 35.5)
-      if (thbPrice > 0) {
-        return {
-          ...xauQuote,
-          symbol: tickerUpper,
-          price: thbPrice,
-          currency: 'THB',
-          provider: 'yahoo-gold965',
-        }
+    const { xau, goldObservedAt, fxObservedAt, thai965ThbPerBaht } = await fetchGoldMarketData(forceRefresh)
+    if (xau && goldObservedAt && fxObservedAt && thai965ThbPerBaht) {
+      return {
+        ...xau,
+        symbol: tickerUpper,
+        price: thai965ThbPerBaht,
+        currency: 'THB',
+        provider: `gold965-fx-verified:${xau.provider}`,
+        observationTimestamp: Math.min(Date.parse(goldObservedAt), Date.parse(fxObservedAt)),
       }
     }
     return null
@@ -161,7 +150,7 @@ async function refreshStaleAssetsInBackground(assetIds: string[]) {
       assets.map(async (asset) => {
         const quote = await fetchLiveAssetQuote(asset, true)
         if (quote && quote.price > 0) {
-          await syncAssetLivePrice(asset.id, quote.price, quote.provider)
+          await syncAssetLivePrice(asset.id, quote.price, quote.provider, quote.observationTimestamp)
         }
       })
     )
@@ -215,6 +204,7 @@ export async function getBatchCachedOrFetchPrices(
       where: {
         assetId: { in: missingAssetIds },
         closePrice: { gt: 0 },
+        sourceProvider: { not: LEGACY_THAI_GOLD_PROVIDER },
       },
       orderBy: { priceDate: 'desc' },
       distinct: ['assetId'],
@@ -284,7 +274,8 @@ export async function getBatchCachedOrFetchPrices(
           }
 
           if (staleFallbackMap.has(assetId)) {
-            const fallback = staleFallbackMap.get(assetId)!
+            const stored = staleFallbackMap.get(assetId)!
+            const fallback = { ...stored, isStale: true }
             resultMap.set(assetId, fallback)
             priceMemoryCache.set(assetId, { ...fallback, timestamp: now })
           }
@@ -332,7 +323,7 @@ export async function getCachedOrFetchPrice(
         },
       })
 
-      if (exactCached && Number(exactCached.closePrice) > 0) {
+      if (exactCached && exactCached.sourceProvider !== LEGACY_THAI_GOLD_PROVIDER && Number(exactCached.closePrice) > 0) {
         const result = {
           price: Number(exactCached.closePrice),
           sourceProvider: exactCached.sourceProvider,
@@ -384,6 +375,7 @@ export async function getCachedOrFetchPrice(
       where: {
         assetId,
         closePrice: { gt: 0 },
+        sourceProvider: { not: LEGACY_THAI_GOLD_PROVIDER },
       },
       orderBy: { priceDate: 'desc' },
     })

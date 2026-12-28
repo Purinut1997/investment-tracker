@@ -26,6 +26,8 @@ import {
   ExternalLink,
 } from 'lucide-react'
 
+import type { DailyBriefFreshness } from '@/lib/ai/daily-brief-freshness'
+
 interface AiBriefViewerProps {
   text: string
   modelUsed?: string
@@ -34,6 +36,7 @@ interface AiBriefViewerProps {
   error?: string | null
   asOf?: string | null
   isHistorical?: boolean
+  freshness?: DailyBriefFreshness
   onRegenerate?: () => void
   onCopyNotes: () => void
   onAddToChecklist: (actionText: string) => void
@@ -382,6 +385,7 @@ export function AiBriefViewer({
   updatedAt,
   asOf,
   isHistorical = false,
+  freshness,
   isGenerating,
   error,
   onRegenerate,
@@ -389,6 +393,7 @@ export function AiBriefViewer({
   onAddToChecklist,
 }: AiBriefViewerProps) {
   const parsed = useMemo(() => parseAiResponse(text), [text])
+  const needsRefresh = freshness === 'stale' || freshness === 'unverified'
   const [copied, setCopied] = useState(false)
   const [addedStep, setAddedStep] = useState<number | null>(null)
 
@@ -435,7 +440,7 @@ export function AiBriefViewer({
         </span>}
         {/* Action Buttons */}
         <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
-          {text && (
+          {text && !needsRefresh && (
             <Link
               href={buildCopilotDeepLink(
                 'ต่อยอดจากแผนรายวัน (Daily Plan) วันนี้ ช่วยเชื่อมกับ Tactical Advisor และ Risk Sentinel เพื่อสรุปลำดับสิ่งที่ผมควรทำใน 24 ชั่วโมงนี้ (ซื้อ/รอ/ลดน้ำหนัก/เงินสด) ให้เป็นขั้น 1-2-3'
@@ -446,7 +451,7 @@ export function AiBriefViewer({
               <ExternalLink className="w-3.5 h-3.5" />
             </Link>
           )}
-          {text && (
+          {text && !needsRefresh && (
             <button
               onClick={handleCopy}
               className="px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white border border-white/[0.08] transition-colors flex items-center gap-1.5"
@@ -476,6 +481,14 @@ export function AiBriefViewer({
           </button>}
         </div>
       </div>
+
+      {needsRefresh && (
+        <p role="status" className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">
+          {freshness === 'stale'
+            ? 'ข้อมูลพอร์ตเปลี่ยนหลังสร้างสรุปนี้ ขอคำแนะนำใหม่เพื่อให้ตรงกับพอร์ตล่าสุด'
+            : 'สรุปนี้สร้างก่อนเริ่มตรวจรุ่นของข้อมูลพอร์ต ขอคำแนะนำใหม่ก่อนนำไปใช้'}
+        </p>
+      )}
 
       {/* Error Alert */}
       {error && (
@@ -670,7 +683,7 @@ export function AiBriefViewer({
 
                               <button
                                 onClick={() => handleAdd(act)}
-                                disabled={isAdded}
+                                disabled={needsRefresh || isAdded}
                                 className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all flex items-center gap-1 shrink-0 ${
                                   isAdded
                                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'

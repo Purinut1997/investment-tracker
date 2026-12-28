@@ -23,6 +23,8 @@ import {
   getLiveRegimeOpportunities,
 } from '@/lib/analytics/regime-opportunities'
 import { parseUserInvestmentMemory } from '@/lib/ai/outcome-evaluator'
+import { riskBriefingContextTag, riskBriefingPresetFields } from '@/lib/ai/risk-briefing-context'
+import { regimeAlphaContextTag } from '@/lib/ai/regime-alpha-cache'
 
 export const maxDuration = 45
 
@@ -45,10 +47,12 @@ async function getPortfolioRadarData(userId: string) {
   const limit = await getPositionLimit(userId, memory.maxSinglePositionPercent)
 
   // 3. Fetch default preset target allocation
-  const defaultPreset = await prisma.investmentPreset.findFirst({
-    where: { userId, isDefault: true },
+  const preset = await prisma.investmentPreset.findFirst({
+    where: { userId },
+    orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+    select: riskBriefingPresetFields,
   })
-  const targetAllocation = (defaultPreset?.targetAllocation as Record<string, number>) ?? undefined
+  const targetAllocation = preset?.isDefault ? (preset.targetAllocation as Record<string, number>) : undefined
 
   // 4. Fetch watchlist and enrich first 6 unheld items with live price & pullback signals
   const watchlists = await prisma.watchlistItem.findMany({
@@ -126,6 +130,10 @@ async function getPortfolioRadarData(userId: string) {
     riskReport,
     opportunityReport,
     regimeOpportunities,
+    regimeContextTag: regimeAlphaContextTag({ limit, totalCash, valuationIssues, baseCurrency,
+      holdings: holdingsResult.holdings, report: regimeOpportunities }),
+    briefingContextTag: await riskBriefingContextTag({ baseCurrency, holdings: holdingsResult.holdings,
+      totalCash, valuationIssues, memory, limit, preset }),
   }
 }
 
@@ -146,7 +154,7 @@ export async function GET(req: NextRequest) {
     }).format(new Date())
 
     const [
-      { baseCurrency, holdingsResult, totalCash, valuationIssues, riskReport, opportunityReport, regimeOpportunities },
+      { baseCurrency, holdingsResult, totalCash, valuationIssues, riskReport, opportunityReport, regimeOpportunities, briefingContextTag, regimeContextTag },
       latestAiLog,
       latestRegimeAlphaLog,
     ] = await Promise.all([
@@ -155,10 +163,10 @@ export async function GET(req: NextRequest) {
         where: {
           userId,
           logType: 'advisor',
-          prompt: { contains: 'AI Risk Sentinel' },
+          prompt: { contains: '[AI Risk Sentinel]' },
         },
         orderBy: { createdAt: 'desc' },
-        select: { response: true, modelUsed: true, createdAt: true },
+        select: { prompt: true, response: true, modelUsed: true, createdAt: true },
       }),
       prisma.aiAdviceLog.findFirst({
         where: {
@@ -170,12 +178,12 @@ export async function GET(req: NextRequest) {
           ],
         },
         orderBy: { createdAt: 'desc' },
-        select: { response: true, modelUsed: true, createdAt: true },
+        select: { prompt: true, response: true, modelUsed: true, createdAt: true },
       }),
     ])
 
     let regimeAlphaAi: any = null
-    if (latestRegimeAlphaLog) {
+    if (latestRegimeAlphaLog?.prompt.includes(regimeContextTag)) {
       try {
         regimeAlphaAi = {
           report: JSON.parse(latestRegimeAlphaLog.response),
@@ -195,7 +203,8 @@ export async function GET(req: NextRequest) {
       opportunityReport,
       regimeOpportunities,
       regimeAlphaAi,
-      aiBriefing: latestAiLog
+      aiBriefingStale: Boolean(latestAiLog && !latestAiLog.prompt.includes(briefingContextTag)),
+      aiBriefing: latestAiLog?.prompt.includes(briefingContextTag)
         ? {
             text: latestAiLog.response,
             modelUsed: latestAiLog.modelUsed,
@@ -219,7 +228,7 @@ export async function POST(req: NextRequest) {
   const userId = session.user.id
 
   try {
-    const { baseCurrency, holdingsResult, totalCash, cashValuationIssues, valuationIssues, riskReport, opportunityReport, regimeOpportunities } =
+    const { baseCurrency, holdingsResult, totalCash, cashValuationIssues, valuationIssues, riskReport, opportunityReport, regimeOpportunities, briefingContextTag } =
       await getPortfolioRadarData(userId)
 
     if (holdingsResult.holdings.length === 0) {
@@ -240,6 +249,7 @@ export async function POST(req: NextRequest) {
     // Prepare institutional-grade prompt for Gemini AI
     const prompt = `
 [AI Risk Sentinel]
+${briefingContextTag}
 คุณเป็น "Chief Risk Officer (CRO) & Global Chief Investment Officer (CIO)" สถาบันบริหารความมั่งคั่งระดับโลก (Institutional Wealth Management)
 จงประเมินและสรุปยุทธศาสตร์ "AI Strategic Executive Briefing & Capital Allocation Blueprint" เป็นภาษาไทยระดับมืออาชีพ สำหรับพอร์ตนี้:
 
@@ -304,6 +314,7 @@ ${buildUnifiedDecisionRules('radar')}
               overallRiskLevel: riskReport.overallRiskLevel,
               riskScore: riskReport.overallRiskScore,
               topConcentration: riskReport.concentrationRisks[0]?.ticker ?? null,
+              contextTag: briefingContextTag,
             },
             aiSummaryText: text.slice(0, 500),
           },
@@ -315,6 +326,7 @@ ${buildUnifiedDecisionRules('radar')}
 
     return NextResponse.json({
       success: true,
+      aiBriefingStale: false,
       aiBriefing: {
         text,
         modelUsed,
