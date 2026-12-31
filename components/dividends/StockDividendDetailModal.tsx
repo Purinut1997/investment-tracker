@@ -18,6 +18,7 @@ import {
   Wallet,
   ArrowRight,
   CheckCircle2,
+  Plus,
 } from 'lucide-react'
 import { AnalyzedDividendData } from '@/lib/dividends/dividend-analyzer'
 import { DividendHistoryChart } from './DividendHistoryChart'
@@ -35,6 +36,7 @@ interface StockDividendDetailModalProps {
     yieldOnCostPercent: number
   } | null
   baseCurrency?: string
+  onRecordDividend?: () => void
   onClose: () => void
 }
 
@@ -42,6 +44,7 @@ export function StockDividendDetailModal({
   data,
   userHolding,
   baseCurrency = 'THB',
+  onRecordDividend,
   onClose,
 }: StockDividendDetailModalProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'xd_stats' | 'history'>('overview')
@@ -267,6 +270,19 @@ export function StockDividendDetailModal({
                         ≈ {userHolding.annualEstimatedIncome.toLocaleString()} {currency}
                       </div>
                     </div>
+                    {onRecordDividend && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose()
+                          onRecordDividend()
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>บันทึกปันผล</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -2,10 +2,14 @@
 import { prepareTransactionSubmit } from '@/lib/analytics/retryable-transaction-submit'
 import { getTransactionNetAmount } from '@/lib/analytics/cash-ledger'
 
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import useSWR, { mutate } from 'swr'
-import type { normalizeExtraction } from '@/lib/ai/transaction-extraction'
+import {
+  validateExtractedTxn,
+  type AccountMatchSource,
+  type normalizeExtraction,
+} from '@/lib/ai/transaction-extraction'
 import {
   X,
   Sparkles,
@@ -29,7 +33,19 @@ import {
   Square,
   Edit2,
   Calculator,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Search,
 } from 'lucide-react'
+import {
+  computeDividendPreview,
+  computeGrossAndTaxFromNet,
+  computeTaxFromGross,
+  extractPortfolioDividendStocks,
+  getDividendTaxPresets,
+  type PortfolioDividendStock,
+} from '@/lib/dividends/dividend-form-helpers'
 import {
   ACCOUNT_TYPES,
   accountTypeLabel,
@@ -70,9 +86,58 @@ interface ExtractedTxn {
   txnDate: string
   matchedAccountId?: string
   accountName: string
+  accountMatchSource?: AccountMatchSource
+  derivedFields?: string[]
+  issues?: string[]
+  expectedTotalAmount?: number | null
+  possibleDuplicate?: boolean
+  duplicateReason?: string | null
   note?: string
   confidence?: number
   sourceImageIndex?: number | null
+}
+
+const DERIVED_FIELD_LABELS: Record<string, string> = {
+  totalAmount: 'คำนวณยอดรวมอัตโนมัติ',
+  pricePerUnit: 'คำนวณราคา/หน่วยอัตโนมัติ',
+  quantity: 'คำนวณจำนวนอัตโนมัติ',
+  taxWithheld: 'คำนวณภาษีอัตโนมัติ',
+  dividendGrossAmount: 'คำนวณยอดก่อนหักอัตโนมัติ',
+}
+
+const ACCOUNT_SOURCE_LABELS: Record<Exclude<AccountMatchSource, null>, string> = {
+  explicit: '',
+  fuzzy: 'จับคู่ชื่อบัญชีใกล้เคียง',
+  portfolio: 'จับคู่บัญชีจากพอร์ต',
+  single_currency: 'จับคู่บัญชีสกุลเดียวที่มี',
+}
+
+const AI_EXAMPLE_PROMPTS = [
+  {
+    label: 'ซื้อ/ขายหลายหุ้น',
+    text: 'วันนี้ซื้อ NVDA 2 หุ้น ราคา 135 USD ค่าคอม 1.5\nขาย AAPL 1 หุ้น ราคา 225 USD',
+  },
+  {
+    label: 'รับปันผล + ภาษี',
+    text: 'วันนี้รับปันผล SCHD 12.50 USD หักภาษี 15%\nรับปันผล SCB 500 บาท หักภาษี 10%',
+  },
+  {
+    label: 'ออมทอง Dime!',
+    text: 'เมื่อวานซื้อทอง Dime 100 USD ราคา 3,850 USD/oz',
+  },
+  {
+    label: 'ฝาก/ถอนเงิน',
+    text: 'วันนี้ฝากเงินเข้า Dime! Save 10,000 บาท',
+  },
+]
+
+function getBangkokTodayKey(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date())
 }
 
 interface ExtractedCash {
@@ -94,7 +159,7 @@ const bangkokSlipDateTime = new Intl.DateTimeFormat('sv-SE', {
 function toReviewRows(data: ReturnType<typeof normalizeExtraction>) {
   const txns: ExtractedTxn[] = data.transactions.map((txn) => ({
     ...txn,
-    selected: false,
+    selected: (txn.issues?.length ?? 0) === 0 && !txn.possibleDuplicate,
     ticker: txn.ticker ?? '',
     assetName: txn.assetName ?? '',
     market: txn.market ?? (txn.currency === 'THB' ? 'TH' : 'US'),
@@ -108,10 +173,16 @@ function toReviewRows(data: ReturnType<typeof normalizeExtraction>) {
     txnDate: txn.txnDate ?? '',
     matchedAccountId: txn.matchedAccountId ?? '',
     accountName: txn.accountName ?? '',
+    accountMatchSource: txn.accountMatchSource ?? null,
+    derivedFields: txn.derivedFields ?? [],
+    issues: txn.issues ?? [],
+    expectedTotalAmount: txn.expectedTotalAmount ?? null,
+    possibleDuplicate: Boolean(txn.possibleDuplicate),
+    duplicateReason: txn.duplicateReason ?? null,
   }))
   const cash: ExtractedCash[] = data.cashBalances.map((balance) => ({
     ...balance,
-    selected: false,
+    selected: Boolean(balance.matchedAccountId && balance.balanceDate),
     matchedAccountId: balance.matchedAccountId ?? '',
     accountName: balance.accountName ?? '',
     accountType: ACCOUNT_TYPES.find((type) => type.value === balance.accountType)?.value ?? 'bank',
@@ -131,6 +202,9 @@ interface QuickAddModalProps {
     price?: number
     market?: Market
     assetName?: string
+    assetType?: AssetType
+    accountId?: string
+    estimatedGross?: number
   }
 }
 
@@ -171,7 +245,7 @@ function calculateTxnTotal(
 function compressImage(
   file: File,
   maxDimension = 1600,
-  quality = 0.85
+  quality = 0.88
 ): Promise<{ base64: string; mimeType: string; size: number }> {
   return new Promise((resolve) => {
     if (!file.type.startsWith('image/')) {
@@ -185,14 +259,16 @@ function compressImage(
       img.onload = () => {
         let width = img.width
         let height = img.height
+        const aspectRatio = width > 0 && height > 0 ? Math.max(width / height, height / width) : 1
+        const targetMax = aspectRatio > 1.8 ? 2400 : maxDimension
 
-        if (width > maxDimension || height > maxDimension) {
+        if (width > targetMax || height > targetMax) {
           if (width > height) {
-            height = Math.round((height * maxDimension) / width)
-            width = maxDimension
+            height = Math.round((height * targetMax) / width)
+            width = targetMax
           } else {
-            width = Math.round((width * maxDimension) / height)
-            height = maxDimension
+            width = Math.round((width * targetMax) / height)
+            height = targetMax
           }
         }
 
@@ -245,7 +321,7 @@ export function QuickAddModal({
   initialData,
 }: QuickAddModalProps) {
   const [tab, setTab] = useState<'photos' | 'ai' | 'manual'>(
-    initialData?.ticker ? 'manual' : initialTab
+    initialData?.ticker || initialData?.action ? 'manual' : initialTab
   )
   const [nlText, setNlText] = useState('')
   const [parsing, setParsing] = useState(false)
@@ -271,6 +347,9 @@ export function QuickAddModal({
   const [extractedTxns, setExtractedTxns] = useState<ExtractedTxn[]>([])
   const [extractedCash, setExtractedCash] = useState<ExtractedCash[]>([])
   const [aiSummaryText, setAiSummaryText] = useState('')
+  const [aiModelUsed, setAiModelUsed] = useState('')
+  const [slipContextHint, setSlipContextHint] = useState('')
+  const [previewImageIndex, setPreviewImageIndex] = useState<number | null>(null)
   const [hasExtracted, setHasExtracted] = useState(false)
   const [isDragOver, setIsDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -278,9 +357,17 @@ export function QuickAddModal({
   const manualAttempts = useRef(new Map<string, string>())
   const submitInFlight = useRef(false)
 
-  // Accounts list
+  // Accounts & Portfolio Holdings lists
   const { data: accountsData, isLoading: accountsLoading } = useSWR('/api/accounts')
   const accounts = parseAccountsPayload(accountsData)
+  const { data: holdingsData } = useSWR('/api/portfolio/holdings', {
+    revalidateOnFocus: false,
+    dedupingInterval: 60000,
+  })
+  const portfolioStocks = useMemo(
+    () => extractPortfolioDividendStocks(holdingsData, accounts),
+    [holdingsData, accounts]
+  )
 
   const [creatingAccount, setCreatingAccount] = useState(false)
   const [newAccountName, setNewAccountName] = useState('')
@@ -289,16 +376,20 @@ export function QuickAddModal({
 
   const [dividendMode, setDividendMode] = useState<'gross' | 'net' | 'perShare'>('gross')
   const [dividendAmount, setDividendAmount] = useState('')
+  const [selectedTaxPresetRate, setSelectedTaxPresetRate] = useState<number | null>(null)
+  const [dividendPickerSearch, setDividendPickerSearch] = useState('')
+  const [manualOtherStock, setManualOtherStock] = useState(false)
+  const [showAdvancedDividend, setShowAdvancedDividend] = useState(false)
   const [brokerReference, setBrokerReference] = useState('')
   const [duplicateWarning, setDuplicateWarning] = useState<'manual' | 'batch' | null>(null)
   const [allowPotentialDuplicate, setAllowPotentialDuplicate] = useState(false)
 
   // Manual Form State
   const [formData, setFormData] = useState({
-    accountId: '',
+    accountId: initialData?.accountId || '',
     ticker: initialData?.ticker || '',
     market: (initialData?.market || 'US') as Market,
-    assetType: 'stock' as AssetType,
+    assetType: (initialData?.assetType || 'stock') as AssetType,
     assetName: initialData?.assetName || '',
     txnDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()),
     txnType: (initialData?.action || 'BUY') as TransactionType,
@@ -311,12 +402,16 @@ export function QuickAddModal({
 
   // Sync if initialData is provided/updated
   useEffect(() => {
-    if (initialData?.ticker) {
+    if (initialData?.ticker || initialData?.action) {
       setTab('manual')
+      setShowAdvancedDividend(false)
+      setManualOtherStock(false)
       setFormData((prev) => ({
         ...prev,
+        accountId: initialData.accountId || prev.accountId,
         ticker: initialData.ticker || prev.ticker,
         market: (initialData.market || prev.market) as Market,
+        assetType: (initialData.assetType || prev.assetType) as AssetType,
         txnType: (initialData.action || prev.txnType) as TransactionType,
         pricePerUnit: initialData.price ? String(initialData.price) : prev.pricePerUnit,
         assetName: initialData.assetName || prev.assetName,
@@ -324,7 +419,84 @@ export function QuickAddModal({
     }
   }, [initialData])
 
-  const accountId = formData.accountId || accounts[0]?.id || ''
+  const expectedCurrency = formData.market === 'TH' ? 'THB' : 'USD'
+  const matchingCurrencyAccounts = useMemo(
+    () => accounts.filter((a) => a.currency?.toUpperCase() === expectedCurrency),
+    [accounts, expectedCurrency]
+  )
+  const matchedHolding = useMemo(() => {
+    const cleanTicker = formData.ticker.trim().toUpperCase()
+    if (!cleanTicker) return null
+    return (
+      portfolioStocks.activeStocks.find(
+        (s) => s.ticker === cleanTicker && s.market === formData.market
+      ) ||
+      portfolioStocks.pastStocks.find(
+        (s) => s.ticker === cleanTicker && s.market === formData.market
+      ) ||
+      null
+    )
+  }, [portfolioStocks, formData.ticker, formData.market])
+
+  const accountId =
+    formData.accountId || matchingCurrencyAccounts[0]?.id || accounts[0]?.id || ''
+  const selectedAccount = accounts.find((a) => a.id === accountId)
+  const hasCurrencyMismatch = Boolean(
+    selectedAccount &&
+      selectedAccount.currency?.toUpperCase() !== expectedCurrency
+  )
+
+  useEffect(() => {
+    if (
+      initialData?.action === 'DIVIDEND' &&
+      initialData?.ticker &&
+      !formData.accountId &&
+      accounts.length > 0
+    ) {
+      const targetId =
+        initialData.accountId ||
+        matchedHolding?.preferredAccountId ||
+        matchingCurrencyAccounts[0]?.id ||
+        ''
+      if (targetId) {
+        setFormData((prev) => (prev.accountId ? prev : { ...prev, accountId: targetId }))
+      }
+    }
+  }, [
+    initialData?.action,
+    initialData?.ticker,
+    initialData?.accountId,
+    formData.accountId,
+    accounts.length,
+    matchedHolding?.preferredAccountId,
+    matchingCurrencyAccounts,
+  ])
+
+  function handleSelectDividendStock(stock: PortfolioDividendStock) {
+    const fallbackAccountId =
+      stock.preferredAccountId ||
+      accounts.find((a) => a.currency?.toUpperCase() === stock.currency.toUpperCase())?.id ||
+      ''
+    setFormData((prev) => ({
+      ...prev,
+      ticker: stock.ticker,
+      assetName: stock.assetName,
+      market: stock.market,
+      assetType: stock.assetType,
+      accountId: fallbackAccountId || prev.accountId,
+      taxWithheld:
+        selectedTaxPresetRate !== null && dividendMode === 'gross' && dividendAmount
+          ? String(computeTaxFromGross(Number(dividendAmount) || 0, selectedTaxPresetRate))
+          : prev.taxWithheld,
+    }))
+    if (selectedTaxPresetRate !== null && stock.market !== formData.market) {
+      setSelectedTaxPresetRate(null)
+    }
+    setManualOtherStock(false)
+    setDuplicateWarning(null)
+    setAllowPotentialDuplicate(false)
+    setError('')
+  }
 
   // Fee Breakdown Calculator State
   const [showFeeCalculator, setShowFeeCalculator] = useState(false)
@@ -636,6 +808,7 @@ export function QuickAddModal({
         signal: abortController.signal,
         body: JSON.stringify({
           images: uploadedFiles.map((f) => ({ data: f.base64, mimeType: f.mimeType })),
+          contextHint: slipContextHint.trim() || undefined,
         }),
       })
 
@@ -646,6 +819,7 @@ export function QuickAddModal({
 
       setExtractedTxns(txns)
       setExtractedCash(cash)
+      setAiModelUsed(typeof json.modelUsed === 'string' ? json.modelUsed : '')
       setAiSummaryText(json.data?.summary || `พบ ${txns.length} รายการธุรกรรม และ ${cash.length} บัญชีเงินสด`)
       setHasExtracted(true)
 
@@ -930,8 +1104,59 @@ export function QuickAddModal({
         const updated = { ...item, ...patch }
         if (patch.ticker !== undefined) {
           updated.ticker = patch.ticker.toUpperCase()
+          const match = portfolioStocks.activeStocks.find(
+            (s) => s.ticker === updated.ticker
+          )
+          if (match) {
+            updated.market = match.market
+            updated.assetType = match.assetType
+            updated.currency = match.currency
+            updated.assetName = match.assetName
+            const currentAcc = accounts.find((a) => a.id === updated.matchedAccountId)
+            if (!currentAcc || currentAcc.currency?.toUpperCase() !== match.currency.toUpperCase()) {
+              const targetAccId =
+                match.preferredAccountId ||
+                accounts.find((a) => a.currency?.toUpperCase() === match.currency.toUpperCase())?.id ||
+                ''
+              const targetAcc = accounts.find((a) => a.id === targetAccId)
+              if (targetAcc) {
+                updated.matchedAccountId = targetAcc.id
+                updated.accountName = targetAcc.accountName
+              }
+            }
+          }
         }
-        if (
+        if (patch.txnType === 'DIVIDEND') {
+          updated.quantity = 0
+          updated.pricePerUnit = 0
+        }
+        if (updated.txnType === 'DIVIDEND') {
+          const f = Number(updated.fee) || 0
+          const t = Number(updated.taxWithheld) || 0
+          const q = Number(updated.quantity) || 0
+          const p = Number(updated.pricePerUnit) || 0
+          if (
+            patch.dividendGrossAmount !== undefined ||
+            patch.taxWithheld !== undefined ||
+            patch.fee !== undefined
+          ) {
+            if (
+              updated.dividendGrossAmount !== undefined &&
+              Number.isFinite(updated.dividendGrossAmount)
+            ) {
+              updated.totalAmount = Math.max(
+                0,
+                Number((updated.dividendGrossAmount - f - t).toFixed(2))
+              )
+            } else if (q > 0 && p > 0) {
+              updated.totalAmount = calculateTxnTotal('DIVIDEND', q, p, f, t)
+            }
+          } else if (patch.quantity !== undefined || patch.pricePerUnit !== undefined) {
+            if (q > 0 && p > 0) {
+              updated.totalAmount = calculateTxnTotal('DIVIDEND', q, p, f, t)
+            }
+          }
+        } else if (
           patch.quantity !== undefined ||
           patch.pricePerUnit !== undefined ||
           patch.fee !== undefined ||
@@ -1023,6 +1248,7 @@ export function QuickAddModal({
       if (txns.length > 0 || cash.length > 0) {
         setExtractedTxns(txns)
         setExtractedCash(cash)
+        setAiModelUsed(typeof json.modelUsed === 'string' ? json.modelUsed : '')
         setAiSummaryText(json.summary || `พบ ${txns.length} รายการธุรกรรมจากข้อความ`)
         setHasExtracted(true)
         setSuccessMsg(`พบ ${txns.length} รายการธุรกรรม ตรวจและเลือกรายการที่จะบันทึก`)
@@ -1312,37 +1538,180 @@ export function QuickAddModal({
           )}
 
           {/* ════════════════ COMMON BATCH REVIEW & SAVE SCREEN ════════════════ */}
-          {hasExtracted ? (
+          {hasExtracted ? (() => {
+            const rowValidations = extractedTxns.map((txn) =>
+              validateExtractedTxn(txn, accounts)
+            )
+            const duplicateCount = extractedTxns.filter((t) => t.possibleDuplicate).length
+            const issueCount = extractedTxns.filter(
+              (t, i) => !t.possibleDuplicate && rowValidations[i].issues.length > 0
+            ).length
+            const readyCount = extractedTxns.length - duplicateCount - issueCount
+            const missingDateCount = extractedTxns.filter(
+              (t) => !t.txnDate || !Number.isFinite(Date.parse(t.txnDate))
+            ).length
+            const mismatchCount = rowValidations.filter(
+              (v) => v.expectedTotalAmount !== null
+            ).length
+            const missingAccountCount = extractedTxns.filter(
+              (t) => !t.matchedAccountId
+            ).length
+
+            return (
             <div className="space-y-4">
               {/* Summary Bar */}
-              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-indigo-500/20 flex items-center justify-center text-indigo-400 shrink-0">
-                    <Sparkles className="w-4 h-4" />
+              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-indigo-500/20 flex items-center justify-center text-indigo-400 shrink-0">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-bold text-white">ผลการจัดเตรียมธุรกรรม</p>
+                        {aiModelUsed && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400 border border-white/[0.08]">
+                            {aiModelUsed}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-zinc-300 mt-0.5">{aiSummaryText}</p>
+                      {extractedTxns.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                            พร้อมบันทึก {readyCount}
+                          </span>
+                          {issueCount > 0 && (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25">
+                              ต้องตรวจ {issueCount}
+                            </span>
+                          )}
+                          {duplicateCount > 0 && (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/25">
+                              อาจซ้ำ {duplicateCount}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-xs font-bold text-white">ผลการจัดเตรียมธุรกรรม</p>
-                    <p className="text-[11px] text-zinc-300">{aiSummaryText}</p>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAddBlankRow}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30 transition-all cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>เพิ่มรายการใหม่</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHasExtracted(false)}
+                      className="text-xs text-zinc-400 hover:text-white px-2.5 py-1.5 underline cursor-pointer"
+                    >
+                      ย้อนกลับ
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleAddBlankRow}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-300 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30 transition-all cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>เพิ่มรายการใหม่</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHasExtracted(false)}
-                    className="text-xs text-zinc-400 hover:text-white px-2.5 py-1.5 underline cursor-pointer"
-                  >
-                    ย้อนกลับ
-                  </button>
-                </div>
+                {/* Bulk Quick-Actions Row */}
+                {extractedTxns.length > 0 &&
+                  (missingDateCount > 0 ||
+                    mismatchCount > 0 ||
+                    missingAccountCount > 0 ||
+                    issueCount > 0 ||
+                    duplicateCount > 0) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-white/[0.08]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExtractedTxns((prev) =>
+                            prev.map((t, i) => ({
+                              ...t,
+                              selected: !t.possibleDuplicate && rowValidations[i].issues.length === 0,
+                            }))
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#181C25] hover:bg-emerald-500/15 text-emerald-300 border border-white/10 transition-colors cursor-pointer"
+                      >
+                        เลือกเฉพาะที่พร้อม ({readyCount})
+                      </button>
+
+                      {missingDateCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const today = getBangkokTodayKey()
+                            setExtractedTxns((prev) =>
+                              prev.map((t) =>
+                                !t.txnDate || !Number.isFinite(Date.parse(t.txnDate))
+                                  ? { ...t, txnDate: today }
+                                  : t
+                              )
+                            )
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#181C25] hover:bg-indigo-500/20 text-indigo-300 border border-white/10 transition-colors cursor-pointer"
+                        >
+                          เติมวันที่วันนี้ ({missingDateCount})
+                        </button>
+                      )}
+
+                      {mismatchCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExtractedTxns((prev) =>
+                              prev.map((t, i) =>
+                                rowValidations[i].expectedTotalAmount !== null
+                                  ? { ...t, totalAmount: rowValidations[i].expectedTotalAmount! }
+                                  : t
+                              )
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#181C25] hover:bg-amber-500/20 text-amber-300 border border-white/10 transition-colors cursor-pointer"
+                        >
+                          ปรับยอดให้ตรงทั้งหมด ({mismatchCount})
+                        </button>
+                      )}
+
+                      {missingAccountCount > 0 && accounts.length > 0 && (
+                        <select
+                          aria-label="ตั้งบัญชีให้รายการที่ขาด"
+                          defaultValue=""
+                          onChange={(e) => {
+                            const accId = e.target.value
+                            if (!accId) return
+                            const target = accounts.find((a) => a.id === accId)
+                            if (!target) return
+                            setExtractedTxns((prev) =>
+                              prev.map((t) =>
+                                !t.matchedAccountId &&
+                                (!t.currency ||
+                                  t.currency.toUpperCase() === target.currency.toUpperCase())
+                                  ? {
+                                      ...t,
+                                      matchedAccountId: target.id,
+                                      accountName: target.accountName,
+                                      currency: target.currency,
+                                    }
+                                  : t
+                              )
+                            )
+                            e.target.value = ''
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] bg-[#181C25] border border-white/10 text-zinc-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                        >
+                          <option value="">ตั้งบัญชีให้รายการที่ขาด...</option>
+                          {accounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.accountName} ({acc.currency})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
               </div>
 
               {/* Extracted Transactions Review Table */}
@@ -1377,14 +1746,40 @@ export function QuickAddModal({
                     </div>
                   </div>
 
+                  <datalist id="portfolio-dividend-tickers">
+                    {portfolioStocks.activeStocks.map((stock) => (
+                      <option key={stock.assetId} value={stock.ticker}>
+                        {stock.assetName} ({stock.market})
+                      </option>
+                    ))}
+                  </datalist>
                   <div className="space-y-2.5 sm:max-h-[380px] sm:overflow-y-auto pr-1">
                     {extractedTxns.map((txn, idx) => {
+                      const liveValidation = rowValidations[idx]
+                      const rowSourceImg =
+                        txn.sourceImageIndex != null && uploadedFiles[txn.sourceImageIndex]
+                          ? uploadedFiles[txn.sourceImageIndex]
+                          : null
+                      const currSym = txn.currency === 'THB' ? '฿' : '$'
+                      const accountSourceLabel = txn.accountMatchSource
+                        ? ACCOUNT_SOURCE_LABELS[txn.accountMatchSource]
+                        : ''
+                      const derivedTags = [
+                        ...(accountSourceLabel ? [accountSourceLabel] : []),
+                        ...(txn.derivedFields ?? [])
+                          .map((f) => DERIVED_FIELD_LABELS[f])
+                          .filter(Boolean),
+                      ]
                       return (
                         <div
                           key={txn.id}
                           className={`p-3.5 rounded-xl border transition-all space-y-3 ${
                             txn.selected
-                              ? 'bg-[#181C25] border-white/10'
+                              ? txn.possibleDuplicate
+                                ? 'bg-[#181C25] border-rose-500/35'
+                                : liveValidation.issues.length > 0
+                                ? 'bg-[#181C25] border-amber-500/35'
+                                : 'bg-[#181C25] border-white/10'
                               : 'bg-[#14161E]/40 border-white/5 opacity-60'
                           }`}
                         >
@@ -1433,6 +1828,7 @@ export function QuickAddModal({
                               <div className="relative flex-1 min-w-[100px] max-w-[150px]">
                                 <input
                                   type="text"
+                                  list="portfolio-dividend-tickers"
                                   value={txn.ticker}
                                   onChange={(e) => handleUpdateTxn(idx, { ticker: e.target.value.toUpperCase() })}
                                   placeholder="ชื่อย่อหุ้น"
@@ -1478,7 +1874,39 @@ export function QuickAddModal({
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                              {/* Source Slip Lightbox Chip */}
+                              {rowSourceImg && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImageIndex(txn.sourceImageIndex!)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-[#12151C] hover:bg-indigo-500/20 border border-white/10 text-[10px] text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                                  title="คลิกดูภาพสลิปต้นฉบับ"
+                                >
+                                  <img
+                                    src={rowSourceImg.base64}
+                                    alt={`สลิป ${txn.sourceImageIndex! + 1}`}
+                                    className="w-4 h-4 rounded object-cover"
+                                  />
+                                  <span>สลิป #{txn.sourceImageIndex! + 1}</span>
+                                </button>
+                              )}
+
+                              {/* Row Status Badge */}
+                              {txn.possibleDuplicate ? (
+                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                  อาจซ้ำ
+                                </span>
+                              ) : liveValidation.issues.length > 0 ? (
+                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  ต้องตรวจ ({liveValidation.issues.length})
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                                  พร้อมบันทึก
+                                </span>
+                              )}
+
                               {/* Account Dropdown */}
                               <select
                                 value={txn.matchedAccountId}
@@ -1513,125 +1941,300 @@ export function QuickAddModal({
                             </div>
                           </div>
 
-                          {/* Bottom Row: Quantity, Price, Fee, Date, Calculated Total */}
-                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-white/[0.04] text-xs">
-                            <div>
-                              <label className="text-[10px] text-zinc-400 block mb-0.5">
-                                จำนวน ({getAssetUnitLabel(txn.ticker, txn.assetType)})
-                              </label>
-                              <input
-                                type="number"
-                                step="any"
-                                value={txn.quantity}
-                                onFocus={(e) => e.target.select()}
-                                onBlur={(e) => {
-                                  const num = parseFloat(e.target.value)
-                                  if (!isNaN(num)) {
-                                    e.target.value = num.toString()
-                                    handleUpdateTxn(idx, { quantity: num })
-                                  }
-                                }}
-                                onChange={(e) => handleUpdateTxn(idx, { quantity: parseFloat(e.target.value) || 0 })}
-                                className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                              />
-                            </div>
-
-                            <div>
-                              <label className="text-[10px] text-zinc-400 block mb-0.5">ราคาต่อหน่วย ({txn.currency})</label>
-                              <input
-                                type="number"
-                                step="any"
-                                value={txn.pricePerUnit}
-                                onFocus={(e) => e.target.select()}
-                                onBlur={(e) => {
-                                  const num = parseFloat(e.target.value)
-                                  if (!isNaN(num)) {
-                                    e.target.value = num.toString()
-                                    handleUpdateTxn(idx, { pricePerUnit: num })
-                                  }
-                                }}
-                                onChange={(e) => handleUpdateTxn(idx, { pricePerUnit: parseFloat(e.target.value) || 0 })}
-                                className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                              />
-                            </div>
-
-                            <div>
-                              <div className="flex items-center justify-between mb-0.5">
-                                <label className="text-[10px] text-zinc-400">ค่าคอมฯ/ธรรมเนียม</label>
-                                <div className="group relative">
-                                  <HelpCircle className="w-3 h-3 text-zinc-500 hover:text-indigo-400 transition-colors cursor-pointer" />
-                                  <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block w-56 p-2.5 bg-[#1F2430] border border-white/10 rounded-xl text-[10px] text-zinc-300 shadow-2xl z-30 pointer-events-none">
-                                    <p className="font-bold text-white mb-1">
-                                      {txn.currency === 'THB' ? '🇹🇭 หุ้นไทย (THB)' : '🇺🇸 หุ้นนอก (USD)'}
-                                    </p>
-                                    <p className="leading-relaxed">
-                                      {txn.currency === 'THB'
-                                        ? 'ยอดรวม = ค่าคอมมิชชั่น + ค่าธรรมเนียมอื่นๆ + VAT 7%'
-                                        : txn.txnType === 'SELL'
-                                        ? 'ยอดรวม = ค่าคอมฯ + VAT 7% + ค่าธรรมเนียมรอจ่าย (SEC Fee) + TAF Fee'
-                                        : 'ยอดรวม = ค่าคอมฯ + VAT 7%'}
-                                    </p>
+                          {/* Bottom Row: Lump-sum Dividend vs Standard Qty/Price */}
+                          {txn.txnType === 'DIVIDEND' && !(txn.quantity > 0 && txn.pricePerUnit > 0) ? (
+                            <div className="space-y-2 pt-2 border-t border-white/[0.04] text-xs">
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">
+                                    ยอดก่อนหัก ({txn.currency})
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="any"
+                                    placeholder="ถ้ามี"
+                                    value={txn.dividendGrossAmount ?? ''}
+                                    onChange={(e) =>
+                                      handleUpdateTxn(idx, {
+                                        dividendGrossAmount:
+                                          e.target.value === ''
+                                            ? undefined
+                                            : parseFloat(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+                                <div>
+                                  <div className="flex items-center justify-between mb-0.5 gap-1">
+                                    <label className="text-[10px] text-zinc-400">ภาษีหัก ณ ที่จ่าย</label>
+                                    {(txn.dividendGrossAmount ?? 0) > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const rate = txn.currency === 'THB' ? 0.1 : 0.15
+                                          handleUpdateTxn(idx, {
+                                            taxWithheld: computeTaxFromGross(
+                                              txn.dividendGrossAmount || 0,
+                                              rate
+                                            ),
+                                          })
+                                        }}
+                                        className="text-[9px] font-semibold px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30 border border-indigo-500/30 cursor-pointer"
+                                      >
+                                        {txn.currency === 'THB' ? '10%' : '15%'}
+                                      </button>
+                                    )}
                                   </div>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="any"
+                                    value={txn.taxWithheld}
+                                    onChange={(e) =>
+                                      handleUpdateTxn(idx, {
+                                        taxWithheld: parseFloat(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">
+                                    ค่าธรรมเนียม
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="any"
+                                    value={txn.fee}
+                                    onChange={(e) =>
+                                      handleUpdateTxn(idx, {
+                                        fee: parseFloat(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs tabular-nums focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">
+                                    วันที่เงินเข้าจริง
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={txn.txnDate ? txn.txnDate.split('T')[0] : ''}
+                                    onChange={(e) => handleUpdateTxn(idx, { txnDate: e.target.value })}
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+                                <div className="col-span-2 sm:col-span-1 flex flex-col justify-end text-right">
+                                  <span className="text-[10px] text-zinc-400 mb-0.5">
+                                    รับสุทธิ ({txn.currency})
+                                  </span>
+                                  {txn.dividendGrossAmount === undefined ? (
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="any"
+                                      value={txn.totalAmount}
+                                      onChange={(e) =>
+                                        handleUpdateTxn(idx, {
+                                          totalAmount: parseFloat(e.target.value) || 0,
+                                        })
+                                      }
+                                      className="w-full bg-[#12151C] border border-emerald-500/30 rounded px-2 py-1 text-right text-emerald-400 font-bold font-mono text-xs tabular-nums focus:outline-none focus:border-emerald-400"
+                                    />
+                                  ) : (
+                                    <span className="font-mono font-bold text-emerald-400 text-xs tabular-nums py-1">
+                                      +{txn.currency === 'USD' ? '$' : '฿'}
+                                      {Number(txn.totalAmount).toLocaleString('en-US', {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 2,
+                                      })}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
-                              <input
-                                type="number"
-                                step="any"
-                                value={txn.fee}
-                                onFocus={(e) => e.target.select()}
-                                onBlur={(e) => {
-                                  const num = parseFloat(e.target.value)
-                                  if (!isNaN(num)) {
-                                    e.target.value = num.toString()
-                                    handleUpdateTxn(idx, { fee: num })
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  maxLength={120}
+                                  placeholder="เลขอ้างอิงโบรกเกอร์ (ถ้ามี)"
+                                  value={txn.brokerReference ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateTxn(idx, { brokerReference: e.target.value })
                                   }
-                                }}
-                                onChange={(e) => handleUpdateTxn(idx, { fee: parseFloat(e.target.value) || 0 })}
-                                className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                              />
+                                  className="flex-1 min-w-[180px] max-w-[260px] rounded border border-white/10 bg-[#12151C] px-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+                                />
+                              </div>
                             </div>
+                          ) : (
+                            <>
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-white/[0.04] text-xs">
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">
+                                    จำนวน ({getAssetUnitLabel(txn.ticker, txn.assetType)})
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    value={txn.quantity}
+                                    onFocus={(e) => e.target.select()}
+                                    onBlur={(e) => {
+                                      const num = parseFloat(e.target.value)
+                                      if (!isNaN(num)) {
+                                        e.target.value = num.toString()
+                                        handleUpdateTxn(idx, { quantity: num })
+                                      }
+                                    }}
+                                    onChange={(e) => handleUpdateTxn(idx, { quantity: parseFloat(e.target.value) || 0 })}
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
 
-                            <div>
-                              <label className="text-[10px] text-zinc-400 block mb-0.5">{txn.txnType === 'DIVIDEND' ? 'วันที่เงินเข้าจริง' : 'วันที่ทำรายการ'}</label>
-                              <input
-                                type="date"
-                                value={txn.txnDate ? txn.txnDate.split('T')[0] : ''}
-                                onChange={(e) => handleUpdateTxn(idx, { txnDate: e.target.value })}
-                                className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                              />
-                            </div>
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">ราคาต่อหน่วย ({txn.currency})</label>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    value={txn.pricePerUnit}
+                                    onFocus={(e) => e.target.select()}
+                                    onBlur={(e) => {
+                                      const num = parseFloat(e.target.value)
+                                      if (!isNaN(num)) {
+                                        e.target.value = num.toString()
+                                        handleUpdateTxn(idx, { pricePerUnit: num })
+                                      }
+                                    }}
+                                    onChange={(e) => handleUpdateTxn(idx, { pricePerUnit: parseFloat(e.target.value) || 0 })}
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
 
-                            <div className="col-span-2 sm:col-span-1 flex flex-col justify-end text-right">
-                              <span className="text-[10px] text-zinc-400">มูลค่ารวม</span>
-                              <span className="font-mono font-bold text-white text-xs tabular-nums">
-                                {txn.currency === 'USD' ? '$' : '฿'}
-                                {Number(txn.totalAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{' '}
-                                {txn.currency}
-                              </span>
-                            </div>
-                          </div>
-                          {txn.txnType === 'DIVIDEND' && (
-                            <div className="grid grid-cols-2 gap-2 pt-2 text-xs sm:grid-cols-3">
-                              <label className="text-slate-400">ยอดสุทธิที่รับจริง
-                                <input type="number" min="0" step="any" value={txn.totalAmount}
-                                  onChange={e => handleUpdateTxn(idx, { totalAmount: Number(e.target.value) })}
-                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
-                              </label>
-                              <label className="text-slate-400">ยอดก่อนหัก (ถ้ามี)
-                                <input type="number" min="0" step="any" value={txn.dividendGrossAmount ?? ''}
-                                  onChange={e => handleUpdateTxn(idx, { dividendGrossAmount: e.target.value ? Number(e.target.value) : undefined })}
-                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
-                              </label>
-                              <label className="text-slate-400">ภาษีตามสลิป
-                                <input type="number" min="0" step="any" value={txn.taxWithheld}
-                                  onChange={e => handleUpdateTxn(idx, { taxWithheld: Number(e.target.value) })}
-                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
-                              </label>
-                              <label className="text-slate-400">เลขอ้างอิง (ถ้ามี)
-                                <input maxLength={120} value={txn.brokerReference ?? ''}
-                                  onChange={e => handleUpdateTxn(idx, { brokerReference: e.target.value })}
-                                  className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
-                              </label>
+                                <div>
+                                  <div className="flex items-center justify-between mb-0.5">
+                                    <label className="text-[10px] text-zinc-400">ค่าคอมฯ/ธรรมเนียม</label>
+                                    <div className="group relative">
+                                      <HelpCircle className="w-3 h-3 text-zinc-500 hover:text-indigo-400 transition-colors cursor-pointer" />
+                                      <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block w-56 p-2.5 bg-[#1F2430] border border-white/10 rounded-xl text-[10px] text-zinc-300 shadow-2xl z-30 pointer-events-none">
+                                        <p className="font-bold text-white mb-1">
+                                          {txn.currency === 'THB' ? '🇹🇭 หุ้นไทย (THB)' : '🇺🇸 หุ้นนอก (USD)'}
+                                        </p>
+                                        <p className="leading-relaxed">
+                                          {txn.currency === 'THB'
+                                            ? 'ยอดรวม = ค่าคอมมิชชั่น + ค่าธรรมเนียมอื่นๆ + VAT 7%'
+                                            : txn.txnType === 'SELL'
+                                            ? 'ยอดรวม = ค่าคอมฯ + VAT 7% + ค่าธรรมเนียมรอจ่าย (SEC Fee) + TAF Fee'
+                                            : 'ยอดรวม = ค่าคอมฯ + VAT 7%'}
+                                        </p>
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    value={txn.fee}
+                                    onFocus={(e) => e.target.select()}
+                                    onBlur={(e) => {
+                                      const num = parseFloat(e.target.value)
+                                      if (!isNaN(num)) {
+                                        e.target.value = num.toString()
+                                        handleUpdateTxn(idx, { fee: num })
+                                      }
+                                    }}
+                                    onChange={(e) => handleUpdateTxn(idx, { fee: parseFloat(e.target.value) || 0 })}
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="text-[10px] text-zinc-400 block mb-0.5">{txn.txnType === 'DIVIDEND' ? 'วันที่เงินเข้าจริง' : 'วันที่ทำรายการ'}</label>
+                                  <input
+                                    type="date"
+                                    value={txn.txnDate ? txn.txnDate.split('T')[0] : ''}
+                                    onChange={(e) => handleUpdateTxn(idx, { txnDate: e.target.value })}
+                                    className="w-full bg-[#12151C] border border-white/10 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                                  />
+                                </div>
+
+                                <div className="col-span-2 sm:col-span-1 flex flex-col justify-end text-right">
+                                  <span className="text-[10px] text-zinc-400">มูลค่ารวม</span>
+                                  <span className="font-mono font-bold text-white text-xs tabular-nums">
+                                    {txn.currency === 'USD' ? '$' : '฿'}
+                                    {Number(txn.totalAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{' '}
+                                    {txn.currency}
+                                  </span>
+                                </div>
+                              </div>
+                              {txn.txnType === 'DIVIDEND' && (
+                                <div className="grid grid-cols-2 gap-2 pt-2 text-xs sm:grid-cols-3">
+                                  <label className="text-slate-400">ยอดสุทธิที่รับจริง
+                                    <input type="number" min="0" step="any" value={txn.totalAmount}
+                                      onChange={e => handleUpdateTxn(idx, { totalAmount: Number(e.target.value) })}
+                                      className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                                  </label>
+                                  <label className="text-slate-400">ยอดก่อนหัก (ถ้ามี)
+                                    <input type="number" min="0" step="any" value={txn.dividendGrossAmount ?? ''}
+                                      onChange={e => handleUpdateTxn(idx, { dividendGrossAmount: e.target.value ? Number(e.target.value) : undefined })}
+                                      className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                                  </label>
+                                  <label className="text-slate-400">ภาษีตามสลิป
+                                    <input type="number" min="0" step="any" value={txn.taxWithheld}
+                                      onChange={e => handleUpdateTxn(idx, { taxWithheld: Number(e.target.value) })}
+                                      className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                                  </label>
+                                  <label className="text-slate-400">เลขอ้างอิง (ถ้ามี)
+                                    <input maxLength={120} value={txn.brokerReference ?? ''}
+                                      onChange={e => handleUpdateTxn(idx, { brokerReference: e.target.value })}
+                                      className="block w-full rounded border border-white/10 bg-[#12151C] p-1 text-white" />
+                                  </label>
+                                </div>
+                              )}
+                            </>
+                          )}
+                          {(txn.possibleDuplicate ||
+                            liveValidation.issues.length > 0 ||
+                            derivedTags.length > 0) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-white/[0.04]">
+                              {txn.possibleDuplicate && txn.duplicateReason && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-300 border border-rose-500/25 text-[10px]">
+                                  <AlertCircle className="w-3 h-3 shrink-0" />
+                                  {txn.duplicateReason}
+                                </span>
+                              )}
+                              {liveValidation.issues.map((issue) => (
+                                <span
+                                  key={issue}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/25 text-[10px]"
+                                >
+                                  {issue}
+                                </span>
+                              ))}
+                              {liveValidation.expectedTotalAmount !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateTxn(idx, {
+                                      totalAmount: liveValidation.expectedTotalAmount!,
+                                    })
+                                  }
+                                  className="px-2 py-0.5 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/40 text-[10px] font-semibold font-mono tabular-nums cursor-pointer transition-colors"
+                                >
+                                  ปรับยอดเป็น {currSym}
+                                  {liveValidation.expectedTotalAmount.toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </button>
+                              )}
+                              {derivedTags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="px-1.5 py-0.5 rounded bg-white/[0.04] text-zinc-400 border border-white/[0.06] text-[10px]"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
                             </div>
                           )}
                         </div>
@@ -1759,7 +2362,8 @@ export function QuickAddModal({
                 </div>
               )}
             </div>
-          ) : (
+            )
+          })() : (
             <>
               {/* ════════════════ TAB 1: MULTI-IMAGE SCAN (AI) ════════════════ */}
               {tab === 'photos' && (
@@ -1865,6 +2469,18 @@ export function QuickAddModal({
                           </div>
                         ))}
                       </div>
+                      <div className="pt-1">
+                        <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                          คำใบ้เพิ่มเติมให้ AI (ไม่บังคับ)
+                        </label>
+                        <input
+                          type="text"
+                          value={slipContextHint}
+                          onChange={(e) => setSlipContextHint(e.target.value)}
+                          placeholder="เช่น ทั้งหมดนี้เป็นบัญชี Dime! USD, ปันผลหักภาษี 15%, ข้ามรายการยกเลิก"
+                          className="w-full bg-[#181C25] border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1882,22 +2498,35 @@ export function QuickAddModal({
                     </div>
                     <textarea
                       className={`${inputClass} min-h-[140px] resize-none font-mono text-xs`}
-                      placeholder="วางข้อความรายงานสรุป หรือพิมพ์หลายรายการ เช่น:&#10;• ซื้อ NVDA 10 หุ้น 120 USD ค่าคอม 2&#10;• ซื้อทอง Dime 100 USD ราคา 3,850 หรือ ออมทองใน Dime 0.025 oz&#10;• ขาย MU 0.319 หุ้น ราคา 1034 USD&#10;• รับปันผล GOOGL 0.44 USD วันที่ 15 ก.ย. 69 บัญชี Dime! USD"
+                      placeholder="วางข้อความรายงานสรุป หรือพิมพ์หลายรายการ เช่น:&#10;• วันนี้ซื้อ NVDA 2 หุ้น ราคา 135 USD ค่าคอม 1.5&#10;• เมื่อวานซื้อทอง Dime 100 USD ราคา 3,850&#10;• รับปันผล SCHD 12.50 USD หักภาษี 15%&#10;• รับปันผล SCB 500 บาท หักภาษี 10%"
                       value={nlText}
                       onChange={(e) => setNlText(e.target.value)}
                       disabled={parsing}
                       autoFocus
                     />
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                      <span className="text-[10px] text-zinc-500 mr-0.5">ตัวอย่างด่วน:</span>
+                      {AI_EXAMPLE_PROMPTS.map((ex) => (
+                        <button
+                          key={ex.label}
+                          type="button"
+                          onClick={() => setNlText(ex.text)}
+                          className="px-2.5 py-1 rounded-lg bg-[#181C25] hover:bg-indigo-600/20 text-zinc-300 hover:text-white border border-white/[0.08] text-[11px] font-medium transition-colors cursor-pointer"
+                        >
+                          {ex.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
                   <div className="p-3.5 rounded-xl bg-[#181C25] border border-white/[0.06] text-xs text-zinc-400 space-y-1.5">
                     <p className="font-semibold text-indigo-400 flex items-center gap-1.5 uppercase tracking-wider text-[10px]">
                       <HelpCircle className="w-3.5 h-3.5" />
-                      รองรับการบันทึกทีเดียวหลายหุ้นหลายรายการ
+                      AI เข้าใจพอร์ตและบริบทของคุณอัตโนมัติ
                     </p>
-                    <p className="text-[11px]">• สามารถวางสรุปรายงานการซื้อขายประจำเดือน/ปี (แปลง พ.ศ. 2568, 2569 เป็น ค.ศ. อัตโนมัติ)</p>
-                    <p className="text-[11px]">• สกัดทุกหุ้นและประเภทธุรกรรม (ซื้อ, ขาย, ปันผล, ค่าธรรมเนียม) ลงตารางให้อัตโนมัติ</p>
-                    <p className="text-[11px]">• คุณสามารถตรวจสอบ ปรับเปลี่ยนราคา/จำนวน หรือเพิ่มรายการเองได้ก่อนบันทึก</p>
+                    <p className="text-[11px]">• รองรับวันที่แบบไทยและคำสัมพัทธ์ (&ldquo;วันนี้&rdquo;, &ldquo;เมื่อวาน&rdquo;, ปี พ.ศ. 2568/2569) และชื่อหุ้นภาษาไทย</p>
+                    <p className="text-[11px]">• จับคู่บัญชีตามพอร์ตจริง, คำนวณภาษีปันผล % และตรวจสอบยอดรวม/รายการซ้ำให้อัตโนมัติ</p>
+                    <p className="text-[11px]">• ตรวจสอบหรือแก้ไขทุกแถวในตารางก่อนบันทึกจริงได้เสมอ</p>
                   </div>
                 </form>
               )}
@@ -1917,6 +2546,7 @@ export function QuickAddModal({
                     <button
                       type="button"
                       onClick={() => {
+                        const isDirectDiv = isDividend && dividendMode !== 'perShare'
                         const initialItem: ExtractedTxn = {
                           id: `manual_${Date.now()}_1`,
                           selected: true,
@@ -1925,10 +2555,17 @@ export function QuickAddModal({
                           assetName: formData.assetName.trim() || formData.ticker.trim().toUpperCase() || '',
                           market: formData.market,
                           assetType: formData.assetType,
-                          quantity: quantityNum > 0 ? quantityNum : 1,
-                          pricePerUnit: priceNum > 0 ? priceNum : 0,
-                          fee: feeNum,
-                          taxWithheld: taxNum,
+                          quantity: isDirectDiv ? 0 : quantityNum > 0 ? quantityNum : 1,
+                          pricePerUnit: isDirectDiv ? 0 : priceNum > 0 ? priceNum : 0,
+                          fee: isNetOnly ? 0 : feeNum,
+                          taxWithheld: isNetOnly ? 0 : taxNum,
+                          ...(isDividend && {
+                            dividendGrossAmount:
+                              dividendMode === 'gross' && dividendAmount
+                                ? Number(dividendAmount)
+                                : undefined,
+                            brokerReference: brokerReference.trim() || undefined,
+                          }),
                           totalAmount: Number(totalAmount) || 0,
                           currency: formData.market === 'TH' ? 'THB' : 'USD',
                           txnDate: formData.txnDate || new Date().toISOString().split('T')[0],
@@ -1949,154 +2586,870 @@ export function QuickAddModal({
                   </div>
 
                   <form onSubmit={handleManualSubmit} id="manual-form" className="space-y-4">
-                    {/* Quick Asset Category Selector (Supports Dime! Gold 99.99% & Thai Gold 96.5%) */}
-                    <div>
-                      <label className={labelClass}>ประเภทสินทรัพย์ที่ต้องการบันทึก</label>
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                        {[
-                          {
-                            id: 'US' as const,
-                            label: '🇺🇸 หุ้นสหรัฐฯ',
-                            active: formData.market === 'US' && formData.assetType !== 'gold',
-                          },
-                          {
-                            id: 'TH' as const,
-                            label: '🇹🇭 หุ้นไทย / กองทุน',
-                            active: formData.market === 'TH' && formData.assetType !== 'gold',
-                          },
-                          {
-                            id: 'DIME_GOLD' as const,
-                            label: '🪙 ทอง Dime! 99.99%',
-                            active:
-                              formData.assetType === 'gold' && !isThai965GoldTicker(formData.ticker),
-                          },
-                          {
-                            id: 'THAI_GOLD' as const,
-                            label: '🥇 ทองไทย 96.5%',
-                            active:
-                              formData.assetType === 'gold' && isThai965GoldTicker(formData.ticker),
-                          },
-                          {
-                            id: 'CRYPTO' as const,
-                            label: '₿ คริปโต',
-                            active: formData.market === 'CRYPTO' || formData.assetType === 'crypto',
-                          },
-                        ].map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => selectManualCategory(opt.id)}
-                            className={`px-2.5 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer text-center ${
-                              opt.active
-                                ? opt.id === 'DIME_GOLD' || opt.id === 'THAI_GOLD'
-                                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50 shadow-sm'
-                                  : 'bg-indigo-600/25 text-indigo-200 border-indigo-400/50 shadow-sm'
-                                : 'bg-[#181C25] text-zinc-400 hover:text-white border-white/[0.08]'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    {isDividend ? (
+                      <>
+                        {/* Transaction Type & Date */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label className={labelClass}>ประเภทรายการ *</label>
+                            <select
+                              className={inputClass}
+                              value={formData.txnType}
+                              onChange={(e) =>
+                                setFormData({ ...formData, txnType: e.target.value as TransactionType })
+                              }
+                            >
+                              <option value="BUY">ซื้อ (BUY)</option>
+                              <option value="SELL">ขาย (SELL)</option>
+                              <option value="DIVIDEND">ปันผล (DIVIDEND)</option>
+                              <option value="DEPOSIT">ฝากเงิน (DEPOSIT)</option>
+                              <option value="WITHDRAW">ถอนเงิน (WITHDRAW)</option>
+                              <option value="FEE">ค่าธรรมเนียม (FEE)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className={labelClass}>วันที่เงินเข้าจริง *</label>
+                            <input
+                              type="date"
+                              className={inputClass}
+                              value={formData.txnDate}
+                              onChange={(e) => setFormData({ ...formData, txnDate: e.target.value })}
+                              required
+                            />
+                          </div>
+                        </div>
 
-                    {/* Account Selection */}
+                        {/* Section 1: Pick stock from portfolio */}
+                        {(() => {
+                          const hasActiveStocks = portfolioStocks.activeStocks.length > 0
+                          const searchClean = dividendPickerSearch.trim().toLowerCase()
+                          const visibleActiveStocks = searchClean
+                            ? portfolioStocks.activeStocks.filter(
+                                (s) =>
+                                  s.ticker.toLowerCase().includes(searchClean) ||
+                                  s.assetName.toLowerCase().includes(searchClean)
+                              )
+                            : portfolioStocks.activeStocks
+                          const currSym = formData.market === 'TH' ? '฿' : '$'
+                          const taxPresets = getDividendTaxPresets(formData.market)
+                          const divPreview = computeDividendPreview({
+                            mode: dividendMode,
+                            amount: Number(dividendAmount) || 0,
+                            taxWithheld: isNetOnly ? 0 : taxNum,
+                            fee: isNetOnly ? 0 : feeNum,
+                            quantity: quantityNum,
+                            pricePerUnit: priceNum,
+                            heldShares: matchedHolding?.quantity || 0,
+                          })
+                          const hasAdvancedValue =
+                            feeNum > 0 ||
+                            Boolean(brokerReference.trim()) ||
+                            Boolean(formData.note.trim()) ||
+                            dividendMode === 'perShare'
+
+                          return (
+                            <>
+                              <div className="space-y-2.5 p-3.5 rounded-xl bg-[#181C25] border border-white/[0.08]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="text-[11px] font-semibold text-zinc-200 uppercase tracking-wider">
+                                    เลือกหุ้นที่รับปันผล *
+                                  </label>
+                                  {hasActiveStocks && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setManualOtherStock((prev) => !prev)}
+                                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                                    >
+                                      {manualOtherStock
+                                        ? 'เลือกจากหุ้นในพอร์ต'
+                                        : '+ หุ้นอื่น / ขายไปแล้ว'}
+                                    </button>
+                                  )}
+                                </div>
+
+                                {!manualOtherStock && hasActiveStocks ? (
+                                  <div className="space-y-2.5">
+                                    {portfolioStocks.activeStocks.length > 8 && (
+                                      <div className="relative">
+                                        <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                                        <input
+                                          type="text"
+                                          value={dividendPickerSearch}
+                                          onChange={(e) => setDividendPickerSearch(e.target.value)}
+                                          placeholder="ค้นหาชื่อย่อหุ้นในพอร์ต..."
+                                          className="w-full bg-[#12151C] border border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+                                        />
+                                      </div>
+                                    )}
+
+                                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                                      {visibleActiveStocks.map((stock) => {
+                                        const isSelected =
+                                          formData.ticker.trim().toUpperCase() === stock.ticker &&
+                                          formData.market === stock.market
+                                        return (
+                                          <button
+                                            key={stock.assetId}
+                                            type="button"
+                                            onClick={() => handleSelectDividendStock(stock)}
+                                            className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${
+                                              isSelected
+                                                ? 'bg-indigo-600/20 border-indigo-400/60 text-white'
+                                                : 'bg-[#12151C] border-white/[0.07] text-zinc-300 hover:border-white/20 hover:text-white'
+                                            }`}
+                                          >
+                                            <div className="flex items-center justify-between gap-1.5">
+                                              <span className="font-mono font-bold text-xs truncate">
+                                                {stock.market === 'TH' ? '🇹🇭' : '🇺🇸'} {stock.ticker}
+                                              </span>
+                                              <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                                                {stock.currency}
+                                              </span>
+                                            </div>
+                                            <span className="text-[10px] text-zinc-400 font-mono tabular-nums truncate">
+                                              {stock.quantity.toLocaleString('en-US', {
+                                                maximumFractionDigits: 4,
+                                              })}{' '}
+                                              หุ้น
+                                            </span>
+                                          </button>
+                                        )
+                                      })}
+                                      {visibleActiveStocks.length === 0 && (
+                                        <p className="col-span-full text-center text-xs text-zinc-400 py-3">
+                                          ไม่พบหุ้นที่ตรงกับคำค้นหา
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    {matchedHolding && (
+                                      <p className="text-[11px] text-zinc-400">
+                                        เลือกแล้ว:{' '}
+                                        <strong className="text-white font-mono">
+                                          {matchedHolding.ticker}
+                                        </strong>{' '}
+                                        · {matchedHolding.assetName} · ถืออยู่{' '}
+                                        <span className="font-mono tabular-nums text-zinc-200">
+                                          {matchedHolding.quantity.toLocaleString('en-US', {
+                                            maximumFractionDigits: 4,
+                                          })}
+                                        </span>{' '}
+                                        หุ้น
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="space-y-3">
+                                    {portfolioStocks.pastStocks.length > 0 && (
+                                      <div className="space-y-1.5">
+                                        <p className="text-[10px] text-zinc-400 font-medium">
+                                          หุ้นที่เคยถือ (ขายไปแล้ว)
+                                        </p>
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {portfolioStocks.pastStocks.map((stock) => {
+                                            const isSelected =
+                                              formData.ticker.trim().toUpperCase() === stock.ticker &&
+                                              formData.market === stock.market
+                                            return (
+                                              <button
+                                                key={stock.assetId}
+                                                type="button"
+                                                onClick={() => handleSelectDividendStock(stock)}
+                                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors cursor-pointer ${
+                                                  isSelected
+                                                    ? 'bg-indigo-600/20 border-indigo-400/60 text-white'
+                                                    : 'bg-[#12151C] border-white/[0.08] text-zinc-300 hover:border-white/20 hover:text-white'
+                                                }`}
+                                              >
+                                                {stock.market === 'TH' ? '🇹🇭' : '🇺🇸'} {stock.ticker}
+                                              </button>
+                                            )
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                      <div>
+                                        <label className={labelClass}>ตลาด</label>
+                                        <select
+                                          className="w-full bg-[#12151C] border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                                          value={formData.market}
+                                          onChange={(e) => {
+                                            const nextMkt = e.target.value as Market
+                                            const nextCurr = nextMkt === 'TH' ? 'THB' : 'USD'
+                                            const currAcc = accounts.find((a) => a.id === accountId)
+                                            const autoAcc =
+                                              currAcc && currAcc.currency?.toUpperCase() === nextCurr
+                                                ? currAcc.id
+                                                : accounts.find(
+                                                    (a) => a.currency?.toUpperCase() === nextCurr
+                                                  )?.id || accountId
+                                            setFormData({
+                                              ...formData,
+                                              market: nextMkt,
+                                              assetType: nextMkt === 'CRYPTO' ? 'crypto' : 'stock',
+                                              accountId: autoAcc,
+                                            })
+                                            setSelectedTaxPresetRate(null)
+                                          }}
+                                        >
+                                          <option value="US">หุ้นสหรัฐ (USD)</option>
+                                          <option value="TH">หุ้นไทย / กองทุน (THB)</option>
+                                        </select>
+                                      </div>
+                                      <div className="sm:col-span-2">
+                                        <label className={labelClass}>ชื่อย่อสินทรัพย์ *</label>
+                                        <input
+                                          type="text"
+                                          className="w-full bg-[#12151C] border border-white/10 rounded-xl px-3 py-2 text-sm text-white font-mono uppercase font-semibold focus:outline-none focus:border-indigo-500"
+                                          placeholder="เช่น AAPL, SCHD, SCB, PTT"
+                                          value={formData.ticker}
+                                          onChange={(e) =>
+                                            setFormData({
+                                              ...formData,
+                                              ticker: e.target.value.toUpperCase(),
+                                            })
+                                          }
+                                          required
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Inline account selector */}
+                                <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <label className="text-[11px] font-medium text-zinc-400">
+                                      บัญชีรับเงินเข้า ({expectedCurrency}) *
+                                    </label>
+                                    {hasCurrencyMismatch && matchingCurrencyAccounts[0] && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setFormData((prev) => ({
+                                            ...prev,
+                                            accountId: matchingCurrencyAccounts[0].id,
+                                          }))
+                                        }
+                                        className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                                      >
+                                        สลับเป็น {matchingCurrencyAccounts[0].accountName}
+                                      </button>
+                                    )}
+                                  </div>
+                                  <select
+                                    className="w-full bg-[#12151C] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                                    value={accountId}
+                                    onChange={(e) =>
+                                      setFormData({ ...formData, accountId: e.target.value })
+                                    }
+                                    required
+                                  >
+                                    {[
+                                      ...matchingCurrencyAccounts,
+                                      ...accounts.filter(
+                                        (a) => a.currency?.toUpperCase() !== expectedCurrency
+                                      ),
+                                    ].map((acc) => (
+                                      <option key={acc.id} value={acc.id}>
+                                        {acc.accountName} ({accountTypeLabel(acc.accountType)} —{' '}
+                                        {acc.currency})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {hasCurrencyMismatch && (
+                                    <p className="text-[11px] text-amber-300 flex items-center gap-1.5">
+                                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                      <span>
+                                        สกุลเงินบัญชี ({selectedAccount?.currency}) ไม่ตรงกับหุ้น (
+                                        {expectedCurrency}) กรุณาเลือกบัญชี {expectedCurrency}
+                                      </span>
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Section 2: Lump-sum dividend amount */}
+                              <div className="space-y-3">
+                                {dividendMode !== 'perShare' ? (
+                                  <div className="flex bg-[#181C25] p-1 gap-1 rounded-xl border border-white/[0.06]">
+                                    <button
+                                      type="button"
+                                      onClick={() => setDividendMode('gross')}
+                                      className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                        dividendMode === 'gross'
+                                          ? 'bg-indigo-600 text-white shadow-sm'
+                                          : 'text-zinc-400 hover:text-white'
+                                      }`}
+                                    >
+                                      ยอดก่อนหัก + ภาษี
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDividendMode('net')}
+                                      className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                        dividendMode === 'net'
+                                          ? 'bg-indigo-600 text-white shadow-sm'
+                                          : 'text-zinc-400 hover:text-white'
+                                      }`}
+                                    >
+                                      ยอดเงินเข้าสุทธิเท่านั้น
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-indigo-500/10 border border-indigo-500/25 text-xs">
+                                    <span className="text-indigo-200 font-medium">
+                                      โหมดกรอกแบบจำนวนหุ้น × ปันผลต่อหุ้น
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDividendMode('gross')}
+                                      className="text-indigo-300 hover:text-white font-semibold underline cursor-pointer"
+                                    >
+                                      กลับไปกรอกเป็นก้อน
+                                    </button>
+                                  </div>
+                                )}
+
+                                {initialData?.estimatedGross &&
+                                  initialData.estimatedGross > 0 &&
+                                  dividendMode === 'gross' &&
+                                  !dividendAmount && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const est = Number(initialData.estimatedGross!.toFixed(2))
+                                        setDividendAmount(String(est))
+                                        if (selectedTaxPresetRate !== null) {
+                                          setFormData((prev) => ({
+                                            ...prev,
+                                            taxWithheld: String(
+                                              computeTaxFromGross(est, selectedTaxPresetRate)
+                                            ),
+                                          }))
+                                        }
+                                      }}
+                                      className="w-full text-left px-3 py-2 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/15 border border-indigo-500/25 text-xs text-indigo-200 transition-colors cursor-pointer"
+                                    >
+                                      คาดการณ์รอบนี้ ≈{' '}
+                                      <strong className="font-mono tabular-nums text-white">
+                                        {currSym}
+                                        {initialData.estimatedGross.toFixed(2)} {expectedCurrency}
+                                      </strong>{' '}
+                                      — กดใช้ยอดนี้
+                                    </button>
+                                  )}
+
+                                {dividendMode === 'gross' && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                                    <div>
+                                      <label className={labelClass}>
+                                        ยอดปันผลก่อนหัก ({expectedCurrency}) *
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        required
+                                        placeholder="0.00"
+                                        className={`${inputClass} font-mono tabular-nums text-base font-semibold`}
+                                        value={dividendAmount}
+                                        onChange={(e) => {
+                                          const val = e.target.value
+                                          setDividendAmount(val)
+                                          if (selectedTaxPresetRate !== null) {
+                                            setFormData((prev) => ({
+                                              ...prev,
+                                              taxWithheld: String(
+                                                computeTaxFromGross(
+                                                  Number(val) || 0,
+                                                  selectedTaxPresetRate
+                                                )
+                                              ),
+                                            }))
+                                          }
+                                        }}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={labelClass}>
+                                        ภาษีหัก ณ ที่จ่าย ({expectedCurrency})
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        placeholder="0.00"
+                                        className={`${inputClass} font-mono tabular-nums text-base font-semibold`}
+                                        value={formData.taxWithheld}
+                                        onChange={(e) => {
+                                          setSelectedTaxPresetRate(null)
+                                          setFormData({ ...formData, taxWithheld: e.target.value })
+                                        }}
+                                      />
+                                      <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                        {taxPresets.map((preset) => {
+                                          const active = selectedTaxPresetRate === preset.rate
+                                          return (
+                                            <button
+                                              key={preset.label}
+                                              type="button"
+                                              onClick={() => {
+                                                setSelectedTaxPresetRate(preset.rate)
+                                                setFormData((prev) => ({
+                                                  ...prev,
+                                                  taxWithheld: String(
+                                                    computeTaxFromGross(
+                                                      Number(dividendAmount) || 0,
+                                                      preset.rate
+                                                    )
+                                                  ),
+                                                }))
+                                              }}
+                                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                                active
+                                                  ? 'bg-indigo-600/25 text-indigo-200 border-indigo-400/50'
+                                                  : 'bg-[#181C25] text-zinc-400 hover:text-white border-white/[0.08]'
+                                              }`}
+                                            >
+                                              {preset.label}
+                                            </button>
+                                          )
+                                        })}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {dividendMode === 'net' && (
+                                  <div className="space-y-2.5">
+                                    <div>
+                                      <label className={labelClass}>
+                                        ยอดเงินปันผลที่เข้าบัญชีจริง ({expectedCurrency}) *
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        required
+                                        placeholder="0.00"
+                                        className={`${inputClass} font-mono tabular-nums text-base font-semibold`}
+                                        value={dividendAmount}
+                                        onChange={(e) => setDividendAmount(e.target.value)}
+                                      />
+                                    </div>
+                                    {Number(dividendAmount) > 0 &&
+                                      taxPresets.some((p) => p.rate > 0) && (
+                                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                                          <span>ทราบอัตราภาษีที่ถูกหัก?</span>
+                                          {taxPresets
+                                            .filter((p) => p.rate > 0)
+                                            .map((preset) => (
+                                              <button
+                                                key={preset.label}
+                                                type="button"
+                                                onClick={() => {
+                                                  const { gross, tax } = computeGrossAndTaxFromNet(
+                                                    Number(dividendAmount) || 0,
+                                                    preset.rate
+                                                  )
+                                                  setDividendMode('gross')
+                                                  setSelectedTaxPresetRate(preset.rate)
+                                                  setDividendAmount(String(gross))
+                                                  setFormData((prev) => ({
+                                                    ...prev,
+                                                    taxWithheld: String(tax),
+                                                  }))
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg bg-[#181C25] hover:bg-indigo-600/20 text-indigo-300 border border-white/[0.08] font-medium transition-colors cursor-pointer"
+                                              >
+                                                คำนวณย้อนกลับจากหัก {preset.shortLabel}
+                                              </button>
+                                            ))}
+                                        </div>
+                                      )}
+                                  </div>
+                                )}
+
+                                {dividendMode === 'perShare' && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div>
+                                      <label className={labelClass}>จำนวนหุ้น *</label>
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        required
+                                        className={`${inputClass} font-mono tabular-nums`}
+                                        placeholder="0.00"
+                                        value={formData.quantity}
+                                        onChange={(e) =>
+                                          setFormData({ ...formData, quantity: e.target.value })
+                                        }
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={labelClass}>ปันผลต่อหุ้น *</label>
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        required
+                                        className={`${inputClass} font-mono tabular-nums`}
+                                        placeholder="0.00"
+                                        value={formData.pricePerUnit}
+                                        onChange={(e) =>
+                                          setFormData({ ...formData, pricePerUnit: e.target.value })
+                                        }
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={labelClass}>ภาษีหัก ณ ที่จ่าย</label>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        className={`${inputClass} font-mono tabular-nums`}
+                                        placeholder="0.00"
+                                        value={formData.taxWithheld}
+                                        onChange={(e) => {
+                                          setSelectedTaxPresetRate(null)
+                                          setFormData({ ...formData, taxWithheld: e.target.value })
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Section 3: Live Net Summary Box */}
+                              <div
+                                className={`p-4 rounded-xl bg-[#181C25] border flex flex-wrap items-center justify-between gap-3 ${
+                                  divPreview.net > 0 ? 'border-emerald-500/25' : 'border-white/[0.06]'
+                                }`}
+                              >
+                                <div className="space-y-0.5 min-w-0">
+                                  <p className="text-[11px] text-zinc-300 font-semibold uppercase tracking-wider">
+                                    เงินปันผลเข้าบัญชีสุทธิ
+                                  </p>
+                                  <p className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                                    {dividendMode === 'net'
+                                      ? 'บันทึกเฉพาะยอดรับสุทธิ'
+                                      : `ก่อนหัก ${currSym}${(divPreview.gross ?? 0).toLocaleString('en-US', {
+                                          minimumFractionDigits: 2,
+                                          maximumFractionDigits: 2,
+                                        })} − ภาษี ${currSym}${divPreview.tax.toLocaleString('en-US', {
+                                          minimumFractionDigits: 2,
+                                          maximumFractionDigits: 2,
+                                        })}${
+                                          divPreview.effectiveTaxRatePercent !== null
+                                            ? ` (${divPreview.effectiveTaxRatePercent.toFixed(1)}%)`
+                                            : ''
+                                        }${
+                                          divPreview.fee > 0
+                                            ? ` − ค่าธรรมเนียม ${currSym}${divPreview.fee.toLocaleString(
+                                                'en-US',
+                                                { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+                                              )}`
+                                            : ''
+                                        }`}
+                                  </p>
+                                  {matchedHolding &&
+                                    matchedHolding.quantity > 0 &&
+                                    divPreview.impliedPerShare !== null && (
+                                      <p className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                                        ถือปัจจุบัน{' '}
+                                        {matchedHolding.quantity.toLocaleString('en-US', {
+                                          maximumFractionDigits: 4,
+                                        })}{' '}
+                                        หุ้น · เฉลี่ย ≈ {currSym}
+                                        {divPreview.impliedPerShare.toFixed(4)} / หุ้น
+                                      </p>
+                                    )}
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <span
+                                    className={`text-xl font-bold font-mono tabular-nums ${
+                                      divPreview.net < 0 ? 'text-rose-400' : 'text-emerald-400'
+                                    }`}
+                                  >
+                                    {divPreview.net > 0 ? '+' : ''}
+                                    {currSym}
+                                    {divPreview.net.toLocaleString('en-US', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}{' '}
+                                    <span className="text-xs font-semibold text-zinc-400">
+                                      {expectedCurrency}
+                                    </span>
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Section 4: Collapsible Advanced Drawer */}
+                              <div className="rounded-xl border border-white/[0.08] bg-[#181C25]/50 overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAdvancedDividend((prev) => !prev)}
+                                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs text-zinc-300 hover:text-white transition-colors cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-2 font-medium">
+                                    <span>
+                                      ตัวเลือกเพิ่มเติม (ค่าธรรมเนียม, เลขอ้างอิง, บันทึก,
+                                      กรอกแบบต่อหุ้น)
+                                    </span>
+                                    {hasAdvancedValue && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+                                    )}
+                                  </span>
+                                  <ChevronDown
+                                    className={`w-4 h-4 text-zinc-400 transition-transform ${
+                                      showAdvancedDividend ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                                {showAdvancedDividend && (
+                                  <div className="px-3.5 pb-3.5 pt-1 space-y-3 border-t border-white/[0.06]">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                      {!isNetOnly && (
+                                        <div>
+                                          <label className={labelClass}>
+                                            ค่าธรรมเนียม ({expectedCurrency})
+                                          </label>
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            step="any"
+                                            placeholder="0.00"
+                                            className={`${inputClass} font-mono tabular-nums`}
+                                            value={formData.fee}
+                                            onChange={(e) =>
+                                              setFormData({ ...formData, fee: e.target.value })
+                                            }
+                                          />
+                                        </div>
+                                      )}
+                                      <div>
+                                        <label className={labelClass}>
+                                          เลขอ้างอิงโบรกเกอร์ (ถ้ามี)
+                                        </label>
+                                        <input
+                                          className={inputClass}
+                                          maxLength={120}
+                                          value={brokerReference}
+                                          onChange={(e) => setBrokerReference(e.target.value)}
+                                        />
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <label className={labelClass}>บันทึกเพิ่มเติม</label>
+                                      <input
+                                        type="text"
+                                        className={inputClass}
+                                        placeholder="เช่น ปันผลไตรมาส 4"
+                                        value={formData.note}
+                                        onChange={(e) =>
+                                          setFormData({ ...formData, note: e.target.value })
+                                        }
+                                      />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDividendMode((prev) =>
+                                          prev === 'perShare' ? 'gross' : 'perShare'
+                                        )
+                                      }
+                                      className="text-xs text-indigo-400 hover:text-indigo-300 font-medium underline cursor-pointer"
+                                    >
+                                      {dividendMode === 'perShare'
+                                        ? 'เปลี่ยนเป็นกรอกยอดรวมเป็นก้อน (แนะนำ)'
+                                        : 'ต้องการกรอกแบบจำนวนหุ้น × ปันผลต่อหุ้นแทน?'}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </>
+                          )
+                        })()}
+                      </>
+                    ) : (
+                      <>
+                        {/* Quick Asset Category Selector (Supports Dime! Gold 99.99% & Thai Gold 96.5%) */}
+                        <div>
+                          <label className={labelClass}>ประเภทสินทรัพย์ที่ต้องการบันทึก</label>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                            {[
+                              {
+                                id: 'US' as const,
+                                label: '🇺🇸 หุ้นสหรัฐฯ',
+                                active: formData.market === 'US' && formData.assetType !== 'gold',
+                              },
+                              {
+                                id: 'TH' as const,
+                                label: '🇹🇭 หุ้นไทย / กองทุน',
+                                active: formData.market === 'TH' && formData.assetType !== 'gold',
+                              },
+                              {
+                                id: 'DIME_GOLD' as const,
+                                label: '🪙 ทอง Dime! 99.99%',
+                                active:
+                                  formData.assetType === 'gold' && !isThai965GoldTicker(formData.ticker),
+                              },
+                              {
+                                id: 'THAI_GOLD' as const,
+                                label: '🥇 ทองไทย 96.5%',
+                                active:
+                                  formData.assetType === 'gold' && isThai965GoldTicker(formData.ticker),
+                              },
+                              {
+                                id: 'CRYPTO' as const,
+                                label: '₿ คริปโต',
+                                active: formData.market === 'CRYPTO' || formData.assetType === 'crypto',
+                              },
+                            ].map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => selectManualCategory(opt.id)}
+                                className={`px-2.5 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer text-center ${
+                                  opt.active
+                                    ? opt.id === 'DIME_GOLD' || opt.id === 'THAI_GOLD'
+                                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/50 shadow-sm'
+                                      : 'bg-indigo-600/25 text-indigo-200 border-indigo-400/50 shadow-sm'
+                                    : 'bg-[#181C25] text-zinc-400 hover:text-white border-white/[0.08]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Account Selection */}
+                        <div>
+                          <label className={labelClass}>บัญชีการเงิน *</label>
+                          <select
+                            className={inputClass}
+                            value={accountId}
+                            onChange={(e) => setFormData({ ...formData, accountId: e.target.value })}
+                            required
+                          >
+                            {accounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.accountName} ({accountTypeLabel(acc.accountType)} — {acc.currency})
+                              </option>
+                            ))}
+                          </select>
+                          {hasCurrencyMismatch && matchingCurrencyAccounts[0] && (
+                            <p className="mt-1 text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                              <span>
+                                สกุลเงินบัญชี ({selectedAccount?.currency}) ไม่ตรงกับตลาด (
+                                {expectedCurrency})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    accountId: matchingCurrencyAccounts[0].id,
+                                  }))
+                                }
+                                className="font-semibold underline cursor-pointer shrink-0"
+                              >
+                                สลับเป็น {matchingCurrencyAccounts[0].accountName}
+                              </button>
+                            </p>
+                          )}
+                        </div>
+
+                  {/* Transaction Type & Date */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
-                      <label className={labelClass}>บัญชีการเงิน *</label>
+                      <label className={labelClass}>ประเภทรายการ *</label>
                       <select
                         className={inputClass}
-                        value={accountId}
-                        onChange={(e) => setFormData({ ...formData, accountId: e.target.value })}
-                        required
+                        value={formData.txnType}
+                        onChange={(e) => setFormData({ ...formData, txnType: e.target.value as TransactionType })}
                       >
-                        {accounts.map((acc) => (
-                          <option key={acc.id} value={acc.id}>
-                            {acc.accountName} ({accountTypeLabel(acc.accountType)} — {acc.currency})
-                          </option>
-                        ))}
+                        <option value="BUY">ซื้อ (BUY)</option>
+                        <option value="SELL">ขาย (SELL)</option>
+                        <option value="DIVIDEND">ปันผล (DIVIDEND)</option>
+                        <option value="DEPOSIT">ฝากเงิน (DEPOSIT)</option>
+                        <option value="WITHDRAW">ถอนเงิน (WITHDRAW)</option>
+                        <option value="FEE">ค่าธรรมเนียม (FEE)</option>
                       </select>
                     </div>
+                    <div>
+                      <label className={labelClass}>วันที่ทำรายการ *</label>
+                      <input
+                        type="date"
+                        className={inputClass}
+                        value={formData.txnDate}
+                        onChange={(e) => setFormData({ ...formData, txnDate: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
 
-              {/* Transaction Type & Date */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className={labelClass}>ประเภทรายการ *</label>
-                  <select
-                    className={inputClass}
-                    value={formData.txnType}
-                    onChange={(e) => setFormData({ ...formData, txnType: e.target.value as TransactionType })}
-                  >
-                    <option value="BUY">ซื้อ (BUY)</option>
-                    <option value="SELL">ขาย (SELL)</option>
-                    <option value="DIVIDEND">ปันผล (DIVIDEND)</option>
-                    <option value="DEPOSIT">ฝากเงิน (DEPOSIT)</option>
-                    <option value="WITHDRAW">ถอนเงิน (WITHDRAW)</option>
-                    <option value="FEE">ค่าธรรมเนียม (FEE)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className={labelClass}>{isDividend ? 'วันที่เงินเข้าจริง *' : 'วันที่ทำรายการ *'}</label>
-                  <input
-                    type="date"
-                    className={inputClass}
-                    value={formData.txnDate}
-                    onChange={(e) => setFormData({ ...formData, txnDate: e.target.value })}
-                    required
-                  />
-                </div>
-              </div>
-
-              {/* Ticker & Market */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <div className="col-span-1">
-                  <label className={labelClass}>{isGoldMode ? 'ประเภทสินทรัพย์' : 'ตลาด'}</label>
-                  {isGoldMode ? (
-                    <select
-                      className={inputClass}
-                      value={isThai965GoldTicker(formData.ticker) ? 'GOLD965' : 'XAU'}
-                      onChange={(e) =>
-                        selectManualCategory(e.target.value === 'GOLD965' ? 'THAI_GOLD' : 'DIME_GOLD')
-                      }
-                    >
-                      <option value="XAU">🪙 ทอง Dime! 99.99% (USD/oz)</option>
-                      <option value="GOLD965">🥇 ทองไทย 96.5% (THB/บาททอง)</option>
-                    </select>
-                  ) : (
-                    <select
-                      className={inputClass}
-                      value={formData.market}
-                      onChange={(e) => {
-                        const nextMkt = e.target.value as Market
-                        setFormData({
-                          ...formData,
-                          market: nextMkt,
-                          assetType: nextMkt === 'CRYPTO' ? 'crypto' : 'stock',
-                        })
-                      }}
-                    >
-                      <option value="US">หุ้นสหรัฐ</option>
-                      <option value="TH">หุ้นไทย / กองทุน</option>
-                      <option value="CRYPTO">คริปโต</option>
-                    </select>
-                  )}
-                </div>
-                <div className="col-span-1 sm:col-span-2">
-                  <label className={labelClass}>
-                    {isGoldMode ? 'รหัสอ้างอิงทองคำ *' : 'ชื่อย่อสินทรัพย์ *'}
-                  </label>
-                  <input
-                    type="text"
-                    className={`${inputClass} font-mono uppercase font-semibold`}
-                    placeholder={isGoldMode ? 'XAU หรือ GOLD965' : 'GOOGL, MU, AAPL, BTC'}
-                    value={formData.ticker}
-                    onChange={(e) => setFormData({ ...formData, ticker: e.target.value.toUpperCase() })}
-                    required
-                  />
-                </div>
-              </div>
+                  {/* Ticker & Market */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                    <div className="col-span-1">
+                      <label className={labelClass}>{isGoldMode ? 'ประเภทสินทรัพย์' : 'ตลาด'}</label>
+                      {isGoldMode ? (
+                        <select
+                          className={inputClass}
+                          value={isThai965GoldTicker(formData.ticker) ? 'GOLD965' : 'XAU'}
+                          onChange={(e) =>
+                            selectManualCategory(e.target.value === 'GOLD965' ? 'THAI_GOLD' : 'DIME_GOLD')
+                          }
+                        >
+                          <option value="XAU">🪙 ทอง Dime! 99.99% (USD/oz)</option>
+                          <option value="GOLD965">🥇 ทองไทย 96.5% (THB/บาททอง)</option>
+                        </select>
+                      ) : (
+                        <select
+                          className={inputClass}
+                          value={formData.market}
+                          onChange={(e) => {
+                            const nextMkt = e.target.value as Market
+                            const nextCurr = nextMkt === 'TH' ? 'THB' : 'USD'
+                            const currAcc = accounts.find((a) => a.id === accountId)
+                            const autoAcc =
+                              currAcc && currAcc.currency?.toUpperCase() === nextCurr
+                                ? currAcc.id
+                                : accounts.find((a) => a.currency?.toUpperCase() === nextCurr)?.id ||
+                                  accountId
+                            setFormData({
+                              ...formData,
+                              market: nextMkt,
+                              assetType: nextMkt === 'CRYPTO' ? 'crypto' : 'stock',
+                              accountId: autoAcc,
+                            })
+                          }}
+                        >
+                          <option value="US">หุ้นสหรัฐ</option>
+                          <option value="TH">หุ้นไทย / กองทุน</option>
+                          <option value="CRYPTO">คริปโต</option>
+                        </select>
+                      )}
+                    </div>
+                    <div className="col-span-1 sm:col-span-2">
+                      <label className={labelClass}>
+                        {isGoldMode ? 'รหัสอ้างอิงทองคำ *' : 'ชื่อย่อสินทรัพย์ *'}
+                      </label>
+                      <input
+                        type="text"
+                        className={`${inputClass} font-mono uppercase font-semibold`}
+                        placeholder={isGoldMode ? 'XAU หรือ GOLD965' : 'GOOGL, MU, AAPL, BTC'}
+                        value={formData.ticker}
+                        onChange={(e) => setFormData({ ...formData, ticker: e.target.value.toUpperCase() })}
+                        required
+                      />
+                    </div>
+                  </div>
 
               {/* Dime! Gold Live Price & Smart Unit/Spend Calculator */}
-              {isGoldMode && (
+              {!isDividend && isGoldMode && (
                 <div className="p-3.5 rounded-xl bg-amber-500/[0.07] border border-amber-500/25 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs">
@@ -2201,28 +3554,8 @@ export function QuickAddModal({
                 </div>
               )}
 
-              {isDividend && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <label className={labelClass}>ข้อมูลบนสลิป
-                    <select aria-label="ข้อมูลบนสลิป" className={inputClass} value={dividendMode} onChange={e => setDividendMode(e.target.value as typeof dividendMode)}>
-                      <option value="gross">ยอดรวมก่อนหัก</option>
-                      <option value="net">ยอดสุทธิที่รับจริงเท่านั้น</option>
-                      <option value="perShare">จำนวนหุ้นและปันผลต่อหุ้น</option>
-                    </select>
-                  </label>
-                  {isDirectDividend && (
-                    <label className={labelClass}>{isNetOnly ? 'ยอดสุทธิที่รับจริง' : 'ยอดปันผลก่อนหัก'}
-                      <input className={inputClass} type="number" min="0" step="any" required value={dividendAmount}
-                        onChange={e => setDividendAmount(e.target.value)} />
-                    </label>
-                  )}
-                  <label className={labelClass}>เลขอ้างอิงโบรกเกอร์ (ถ้ามี)
-                    <input className={inputClass} maxLength={120} value={brokerReference} onChange={e => setBrokerReference(e.target.value)} />
-                  </label>
-                </div>
-              )}
-              {/* Quantity & Price */}
-              {!isDirectDividend && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {/* Quantity & Price (non-dividend) */}
+              {!isDividend && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className={labelClass}>
                     จำนวน ({getAssetUnitLabel(formData.ticker, formData.assetType)}) *
@@ -2265,8 +3598,8 @@ export function QuickAddModal({
                 </div>
               </div>}
 
-              {/* Fee & Tax */}
-              {!isNetOnly && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {/* Fee & Tax (non-dividend) */}
+              {!isDividend && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className={labelClass}>ค่าธรรมเนียม</label>
@@ -2413,41 +3746,45 @@ export function QuickAddModal({
                 </div>
               )}
 
-              {/* Total Box */}
-              <div className="p-4 rounded-xl bg-[#181C25] border border-white/[0.06] flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-[11px] text-zinc-400 font-semibold uppercase tracking-wider">
-                    ยอดรวมโดยประมาณ
-                  </p>
-                  <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
-                    {formData.txnType === 'SELL'
-                      ? '(จำนวน × ราคา) - ค่าธรรมเนียม - ภาษี'
-                      : formData.txnType === 'DIVIDEND'
-                      ? isNetOnly ? 'ตามยอดในสลิป' : 'ยอดก่อนหัก − ภาษี − ค่าธรรมเนียม'
-                      : formData.txnType === 'FEE'
-                      ? 'ค่าธรรมเนียม'
-                      : '(จำนวน × ราคา) + ค่าธรรมเนียม'}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <span className="text-xl font-bold text-white font-mono tabular-nums">
-                    {formData.market === 'TH' ? '฿' : '$'}
-                    {isNaN(Number(totalAmount)) ? '0.00' : Number(totalAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                  </span>
-                </div>
-              </div>
+              {/* Total Box & Note (non-dividend) */}
+              {!isDividend && (
+                <>
+                  <div className="p-4 rounded-xl bg-[#181C25] border border-white/[0.06] flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-[11px] text-zinc-400 font-semibold uppercase tracking-wider">
+                        ยอดรวมโดยประมาณ
+                      </p>
+                      <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
+                        {formData.txnType === 'SELL'
+                          ? '(จำนวน × ราคา) - ค่าธรรมเนียม - ภาษี'
+                          : formData.txnType === 'FEE'
+                          ? 'ค่าธรรมเนียม'
+                          : '(จำนวน × ราคา) + ค่าธรรมเนียม'}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-xl font-bold text-white font-mono tabular-nums">
+                        {formData.market === 'TH' ? '฿' : '$'}
+                        {isNaN(Number(totalAmount)) ? '0.00' : Number(totalAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  </div>
 
-              {/* Note */}
-              <div>
-                <label className={labelClass}>บันทึกเพิ่มเติม</label>
-                <input
-                  type="text"
-                  className={inputClass}
-                  placeholder="เช่น DCA ประจำเดือน, ซื้อตามแผน"
-                  value={formData.note}
-                  onChange={(e) => setFormData({ ...formData, note: e.target.value })}
-                />
-              </div>
+                  {/* Note */}
+                  <div>
+                    <label className={labelClass}>บันทึกเพิ่มเติม</label>
+                    <input
+                      type="text"
+                      className={inputClass}
+                      placeholder="เช่น DCA ประจำเดือน, ซื้อตามแผน"
+                      value={formData.note}
+                      onChange={(e) => setFormData({ ...formData, note: e.target.value })}
+                    />
+                  </div>
+                </>
+              )}
+                      </>
+                    )}
             </form>
           </div>
         )}
@@ -2571,7 +3908,7 @@ export function QuickAddModal({
                   ) : (
                     <>
                       <Check className="w-3.5 h-3.5" />
-                      <span>บันทึกรายการ</span>
+                      <span>{isDividend ? 'บันทึกปันผล' : 'บันทึกรายการ'}</span>
                     </>
                   )}
                 </button>
@@ -2580,6 +3917,70 @@ export function QuickAddModal({
           </div>
         )}
       </div>
+
+      {/* ── Source Slip Lightbox Preview ── */}
+      {previewImageIndex !== null && uploadedFiles[previewImageIndex] && (
+        <div
+          onClick={() => setPreviewImageIndex(null)}
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/90 backdrop-blur-sm p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-3xl w-full bg-[#12151C] border border-white/10 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+          >
+            <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-white truncate">
+                  สลิป #{previewImageIndex + 1}: {uploadedFiles[previewImageIndex].name}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {uploadedFiles.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewImageIndex(
+                          (previewImageIndex - 1 + uploadedFiles.length) % uploadedFiles.length
+                        )
+                      }
+                      className="p-1.5 rounded-lg bg-[#181C25] text-zinc-300 hover:text-white border border-white/10 cursor-pointer"
+                      aria-label="ภาพก่อนหน้า"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewImageIndex((previewImageIndex + 1) % uploadedFiles.length)
+                      }
+                      className="p-1.5 rounded-lg bg-[#181C25] text-zinc-300 hover:text-white border border-white/10 cursor-pointer"
+                      aria-label="ภาพถัดไป"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewImageIndex(null)}
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                  aria-label="ปิดภาพตัวอย่าง"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto p-4 bg-black/60 flex items-center justify-center">
+              <img
+                src={uploadedFiles[previewImageIndex].base64}
+                alt={uploadedFiles[previewImageIndex].name}
+                className="max-h-[75vh] w-auto object-contain rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Status Modal (Loading / Success / Error Popups) ── */}
       {statusModal && (

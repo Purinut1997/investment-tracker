@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Wallet,
   Sparkles,
+  Plus,
 } from 'lucide-react'
 import { AnalyzedDividendData } from '@/lib/dividends/dividend-analyzer'
 
@@ -28,6 +29,7 @@ interface StockDividendCardProps {
     yieldOnCostPercent: number
   } | null
   baseCurrency?: string
+  onRecordDividend?: () => void
   onClick: () => void
 }
 
@@ -35,6 +37,7 @@ export function StockDividendCard({
   data,
   userHolding,
   baseCurrency = 'THB',
+  onRecordDividend,
   onClick,
 }: StockDividendCardProps) {
   const {
@@ -178,6 +181,19 @@ export function StockDividendCard({
                 <div className="text-[10px] text-slate-400">
                   ถือ {userHolding.quantity.toLocaleString()} หุ้น
                 </div>
+                {onRecordDividend && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onRecordDividend()
+                    }}
+                    className="mt-1 inline-flex items-center gap-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 px-2 py-0.5 text-[10px] font-semibold text-indigo-200 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                    <span>บันทึกปันผล</span>
+                  </button>
+                )}
               </>
             ) : (
               <>

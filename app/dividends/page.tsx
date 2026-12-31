@@ -24,7 +24,9 @@ import {
   ArrowRight,
   Info,
   HelpCircle,
+  Plus,
 } from 'lucide-react'
+import { QuickAddModal } from '@/components/QuickAddModal'
 import { StockDividendCard } from '@/components/dividends/StockDividendCard'
 import { StockDividendDetailModal } from '@/components/dividends/StockDividendDetailModal'
 import { AnalyzedDividendData } from '@/lib/dividends/dividend-analyzer'
@@ -52,6 +54,18 @@ export default function DividendsPage() {
   const [selectedStock, setSelectedStock] = useState<{
     data: AnalyzedDividendData
     userHolding?: any
+    holdingMeta?: {
+      ticker: string
+      market: 'US' | 'TH'
+      assetName: string
+      estimatedGross?: number
+    }
+  } | null>(null)
+  const [recordDividendModal, setRecordDividendModal] = useState<{
+    ticker?: string
+    market?: 'US' | 'TH'
+    assetName?: string
+    estimatedGross?: number
   } | null>(null)
 
   // Standalone search state for stocks not in portfolio
@@ -130,6 +144,15 @@ export default function DividendsPage() {
           description="ดูวัน XD คาดการณ์ ประวัติเงินปันผล และสถิติราคาก่อนและหลัง XD"
           action={
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setRecordDividendModal({})}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-xl font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-sm active:scale-98"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>บันทึกเงินปันผล</span>
+              </button>
+
               <Link
                 href="/performance"
                 className="bg-[#181C25] hover:bg-[#202532] text-slate-300 hover:text-white border border-white/[0.08] px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-sm active:scale-98"
@@ -140,7 +163,7 @@ export default function DividendsPage() {
 
               <Link
                 href="/earnings"
-                className="bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 hover:text-white border border-indigo-500/40 px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-sm active:scale-98"
+                className="bg-[#181C25] hover:bg-[#202532] text-slate-300 hover:text-white border border-white/[0.08] px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-sm active:scale-98"
               >
                 <Calendar className="w-3.5 h-3.5 text-indigo-400" />
                 <span>ปฏิทินผลประกอบการ & งบย้อนหลัง</span>
@@ -161,9 +184,19 @@ export default function DividendsPage() {
         <div className="grid gap-3 sm:grid-cols-3">
           <section className="rounded-xl border border-white/10 p-4">
             <h2 className="text-sm font-semibold text-white">ปันผลที่รับแล้ว</h2>
-            <Link href="/transactions?type=DIVIDEND" className="mt-2 inline-flex min-h-11 items-center text-sm text-indigo-200">
-              ดูรายการเงินเข้าจริง
-            </Link>
+            <div className="mt-2 flex flex-wrap items-center gap-3">
+              <Link href="/transactions?type=DIVIDEND" className="inline-flex min-h-11 items-center text-sm text-indigo-200 hover:text-white">
+                ดูรายการเงินเข้าจริง
+              </Link>
+              <button
+                type="button"
+                onClick={() => setRecordDividendModal({})}
+                className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-[#181C25] hover:bg-[#202532] border border-white/10 px-3 text-xs font-semibold text-emerald-300 transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>บันทึกปันผลใหม่</span>
+              </button>
+            </div>
           </section>
           <section className="rounded-xl border border-white/10 p-4">
             <h2 className="text-sm font-semibold text-white">วันจ่ายที่ประกาศแล้ว</h2>
@@ -457,10 +490,30 @@ export default function DividendsPage() {
                 data={item.dividendData}
                 userHolding={item.userMetrics ? { ...item.userMetrics, quantity: item.holding.quantity, avgCost: item.holding.avgCost, currentValue: item.holding.currentValue } : null}
                 baseCurrency={summary?.baseCurrency || 'THB'}
+                onRecordDividend={() =>
+                  setRecordDividendModal({
+                    ticker: item.holding.ticker,
+                    market: item.holding.market,
+                    assetName: item.holding.assetName,
+                    estimatedGross:
+                      item.userMetrics.estimatedNextPayout > 0
+                        ? item.userMetrics.estimatedNextPayout
+                        : undefined,
+                  })
+                }
                 onClick={() =>
                   setSelectedStock({
                     data: item.dividendData,
                     userHolding: item.userMetrics ? { ...item.userMetrics, quantity: item.holding.quantity, avgCost: item.holding.avgCost, currentValue: item.holding.currentValue } : null,
+                    holdingMeta: {
+                      ticker: item.holding.ticker,
+                      market: item.holding.market,
+                      assetName: item.holding.assetName,
+                      estimatedGross:
+                        item.userMetrics.estimatedNextPayout > 0
+                          ? item.userMetrics.estimatedNextPayout
+                          : undefined,
+                    },
                   })
                 }
               />
@@ -474,7 +527,25 @@ export default function DividendsPage() {
             data={selectedStock.data}
             userHolding={selectedStock.userHolding}
             baseCurrency={summary?.baseCurrency || 'THB'}
+            onRecordDividend={
+              selectedStock.holdingMeta
+                ? () => setRecordDividendModal(selectedStock.holdingMeta!)
+                : undefined
+            }
             onClose={() => setSelectedStock(null)}
+          />
+        )}
+
+        {/* Record Dividend Modal */}
+        {recordDividendModal !== null && (
+          <QuickAddModal
+            initialTab="manual"
+            initialData={{
+              action: 'DIVIDEND',
+              ...recordDividendModal,
+            }}
+            onClose={() => setRecordDividendModal(null)}
+            onSuccess={() => mutate()}
           />
         )}
       </div>

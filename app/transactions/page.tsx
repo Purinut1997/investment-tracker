@@ -36,6 +36,10 @@ import { StatusModal, type StatusDetailItem } from '@/components/ui/StatusModal'
 import { exportTransactionsToExcel } from '@/lib/export/transactions-excel-export'
 import { formatGoldWeightSublabel, getAssetUnitLabel } from '@/lib/market-data/gold'
 import { StockSplitModal } from '@/components/splits/StockSplitModal'
+import {
+  computeTaxFromGross,
+  getDividendTaxPresets,
+} from '@/lib/dividends/dividend-form-helpers'
 
 const TYPE_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
   BUY: { label: 'BUY', color: 'text-emerald-400', bg: 'bg-emerald-500/15 border-emerald-500/30' },
@@ -647,47 +651,116 @@ export default function TransactionsPage() {
                             )}
                           </td>
                           <td className="text-right font-mono text-xs text-slate-200">
-                            <div>
-                              {Number(txn.quantity).toLocaleString('en-US', {
-                                minimumFractionDigits: 0,
-                                maximumFractionDigits:
-                                  txn.asset?.assetType === 'gold' || txn.asset?.assetType === 'crypto'
-                                    ? 6
-                                    : 4,
-                              })}
-                              {txn.asset?.assetType === 'gold' && (
-                                <span className="text-[10px] text-amber-300 ml-1">
-                                  {getAssetUnitLabel(txn.asset?.ticker, txn.asset?.assetType)}
-                                </span>
-                              )}
-                            </div>
-                            {txn.asset?.assetType === 'gold' && (
-                              <div className="text-[10px] text-amber-300/75 font-sans">
-                                {formatGoldWeightSublabel(
-                                  Number(txn.quantity),
-                                  txn.asset?.ticker,
-                                  txn.asset?.assetType
+                            {txn.txnType === 'DIVIDEND' && Number(txn.quantity) === 0 ? (
+                              <span className="text-[11px] text-slate-500 font-sans">รับเป็นก้อน</span>
+                            ) : (
+                              <>
+                                <div>
+                                  {Number(txn.quantity).toLocaleString('en-US', {
+                                    minimumFractionDigits: 0,
+                                    maximumFractionDigits:
+                                      txn.asset?.assetType === 'gold' || txn.asset?.assetType === 'crypto'
+                                        ? 6
+                                        : 4,
+                                  })}
+                                  {txn.asset?.assetType === 'gold' && (
+                                    <span className="text-[10px] text-amber-300 ml-1">
+                                      {getAssetUnitLabel(txn.asset?.ticker, txn.asset?.assetType)}
+                                    </span>
+                                  )}
+                                </div>
+                                {txn.asset?.assetType === 'gold' && (
+                                  <div className="text-[10px] text-amber-300/75 font-sans">
+                                    {formatGoldWeightSublabel(
+                                      Number(txn.quantity),
+                                      txn.asset?.ticker,
+                                      txn.asset?.assetType
+                                    )}
+                                  </div>
                                 )}
-                              </div>
+                              </>
                             )}
                           </td>
                           <td className="text-right font-mono text-xs text-slate-300">
-                            {currSym}
-                            {Number(txn.pricePerUnit).toLocaleString('en-US', {
-                              minimumFractionDigits: 2,
-                            })}
+                            {txn.txnType === 'DIVIDEND' && Number(txn.pricePerUnit) === 0 ? (
+                              txn.dividendGrossAmount != null ? (
+                                <span className="text-slate-300 text-[11px]">
+                                  ก่อนหัก {currSym}
+                                  {Number(txn.dividendGrossAmount).toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )
+                            ) : (
+                              <>
+                                {currSym}
+                                {Number(txn.pricePerUnit).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                })}
+                              </>
+                            )}
                           </td>
                           <td className="text-right font-mono text-xs text-slate-400 hidden lg:table-cell">
-                            {currSym}
-                            {Number(txn.fee || 0).toLocaleString('en-US', {
-                              minimumFractionDigits: 2,
-                            })}
+                            {txn.txnType === 'DIVIDEND' ? (
+                              <div className="space-y-0.5">
+                                {Number(txn.taxWithheld || 0) > 0 ? (
+                                  <div className="text-amber-300/90 text-[11px]">
+                                    ภาษี -{currSym}
+                                    {Number(txn.taxWithheld).toLocaleString('en-US', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-500">
+                                    {currSym}0.00
+                                  </span>
+                                )}
+                                {Number(txn.fee || 0) > 0 && (
+                                  <div className="text-[10px] text-slate-500">
+                                    ธรรมเนียม -{currSym}
+                                    {Number(txn.fee).toLocaleString('en-US', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <>
+                                {currSym}
+                                {Number(txn.fee || 0).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                })}
+                              </>
+                            )}
                           </td>
                           <td className="text-right font-mono text-sm font-bold text-white">
-                            {currSym}
-                            {Number(txn.totalAmount).toLocaleString('en-US', {
-                              minimumFractionDigits: 2,
-                            })}
+                            {txn.txnType === 'DIVIDEND' ? (
+                              <div>
+                                <div className="text-emerald-400 tabular-nums">
+                                  +{currSym}
+                                  {Number(txn.totalAmount).toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                  })}
+                                </div>
+                                {(Number(txn.taxWithheld || 0) > 0 || txn.dividendNetOnly) && (
+                                  <div className="text-[10px] font-sans font-normal text-slate-400">
+                                    สุทธิ
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <>
+                                {currSym}
+                                {Number(txn.totalAmount).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                })}
+                              </>
+                            )}
                           </td>
                           <td className="text-slate-400 whitespace-nowrap hidden md:table-cell text-xs">
                             <div className="flex items-center gap-1.5">
@@ -1076,28 +1149,79 @@ function EditTransactionModal({ txn, onClose, onSuccess }: { txn: any; onClose: 
               />
             </div>
           </div>}
-          {(form.txnType !== 'DIVIDEND' || !netOnly) && <div className="grid grid-cols-2 gap-3.5">
-            <div>
-              <label className={labelClass}>ค่าธรรมเนียม</label>
-              <input
-                type="number"
-                step="any"
-                className={inputClass}
-                value={form.fee}
-                onChange={(e) => setForm({ ...form, fee: e.target.value })}
-              />
+          {(form.txnType !== 'DIVIDEND' || !netOnly) && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3.5">
+                <div>
+                  <label className={labelClass}>ค่าธรรมเนียม</label>
+                  <input
+                    type="number"
+                    step="any"
+                    className={inputClass}
+                    value={form.fee}
+                    onChange={(e) => setForm({ ...form, fee: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className={labelClass}>ภาษี</label>
+                  <input
+                    type="number"
+                    step="any"
+                    className={inputClass}
+                    value={form.taxWithheld}
+                    onChange={(e) => setForm({ ...form, taxWithheld: e.target.value })}
+                  />
+                  {form.txnType === 'DIVIDEND' && (
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      {getDividendTaxPresets(
+                        txn.account?.currency === 'THB' || txn.asset?.market === 'TH' ? 'TH' : 'US'
+                      ).map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => ({
+                              ...prev,
+                              taxWithheld: String(
+                                computeTaxFromGross(
+                                  Number(prev.dividendGrossAmount) || 0,
+                                  preset.rate
+                                )
+                              ),
+                            }))
+                          }
+                          className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-800 hover:bg-indigo-600/30 text-slate-300 hover:text-white border border-slate-700/80 transition-colors cursor-pointer"
+                        >
+                          {preset.shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {form.txnType === 'DIVIDEND' && (() => {
+                const isUsd = txn.account?.currency === 'USD' || txn.asset?.market === 'US'
+                const sym = isUsd ? '$' : '฿'
+                const netVal =
+                  (Number(form.dividendGrossAmount) || 0) -
+                  (Number(form.taxWithheld) || 0) -
+                  (Number(form.fee) || 0)
+                return (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/80 border border-emerald-500/20 flex items-center justify-between text-xs">
+                    <span className="text-slate-400">รับสุทธิ</span>
+                    <span className={`font-mono font-bold tabular-nums ${netVal < 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                      {netVal >= 0 ? '+' : ''}
+                      {sym}
+                      {netVal.toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                )
+              })()}
             </div>
-            <div>
-              <label className={labelClass}>ภาษี</label>
-              <input
-                type="number"
-                step="any"
-                className={inputClass}
-                value={form.taxWithheld}
-                onChange={(e) => setForm({ ...form, taxWithheld: e.target.value })}
-              />
-            </div>
-          </div>}
+          )}
           {dividendDuplicate && <label className="flex gap-2 text-sm text-amber-200">
             <input type="checkbox" checked={confirmDividend} onChange={e => setConfirmDividend(e.target.checked)} />
             ตรวจแล้วว่าเป็นปันผลคนละรายการ
