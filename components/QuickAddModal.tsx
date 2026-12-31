@@ -44,8 +44,9 @@ import {
   computeTaxFromGross,
   extractPortfolioDividendStocks,
   getDividendTaxPresets,
-  type PortfolioDividendStock,
 } from '@/lib/dividends/dividend-form-helpers'
+import { AssetCombobox } from '@/components/AssetCombobox'
+import type { AssetPickerOption } from '@/lib/assets/asset-picker-helpers'
 import {
   ACCOUNT_TYPES,
   accountTypeLabel,
@@ -369,6 +370,89 @@ export function QuickAddModal({
     [holdingsData, accounts]
   )
 
+  const dividendPortfolioPickerItems = useMemo<AssetPickerOption[]>(() => {
+    const active: AssetPickerOption[] = portfolioStocks.activeStocks.map((s) => ({
+      ticker: s.ticker,
+      assetName: s.assetName,
+      market: s.market,
+      assetType: s.assetType,
+      currency: s.currency,
+      source: 'portfolio',
+      quantity: s.quantity,
+      preferredAccountId: s.preferredAccountId,
+    }))
+    const past: AssetPickerOption[] = portfolioStocks.pastStocks.map((s) => ({
+      ticker: s.ticker,
+      assetName: s.assetName,
+      market: s.market,
+      assetType: s.assetType,
+      currency: s.currency,
+      source: 'past',
+      quantity: 0,
+      preferredAccountId: s.preferredAccountId,
+    }))
+    return [...active, ...past]
+  }, [portfolioStocks])
+
+  const allPortfolioPickerItems = useMemo<AssetPickerOption[]>(() => {
+    const rawHoldings: any[] = Array.isArray(holdingsData?.holdings) ? holdingsData.holdings : []
+    const prefByAssetKey = new Map<string, string>()
+    for (const s of [...portfolioStocks.activeStocks, ...portfolioStocks.pastStocks]) {
+      prefByAssetKey.set(`${s.ticker}_${s.market}`, s.preferredAccountId)
+    }
+
+    const seen = new Set<string>()
+    const active: AssetPickerOption[] = []
+    for (const h of rawHoldings) {
+      if (!h?.ticker || !(Number(h.quantity) > 0.000001)) continue
+      const market: Market =
+        h.market === 'TH' ? 'TH' : h.market === 'CRYPTO' ? 'CRYPTO' : 'US'
+      const currency = (h.currency || (market === 'TH' ? 'THB' : 'USD')).toUpperCase()
+      const ticker = String(h.ticker).trim().toUpperCase()
+      const key = `${ticker}_${market}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const assetType: AssetType =
+        h.assetType === 'fund' ||
+        h.assetType === 'crypto' ||
+        h.assetType === 'bond' ||
+        h.assetType === 'gold'
+          ? h.assetType
+          : 'stock'
+      const preferredAccountId =
+        prefByAssetKey.get(key) ||
+        accounts.find((a) => a.currency?.toUpperCase() === currency)?.id ||
+        ''
+      active.push({
+        ticker,
+        assetName: h.assetName || ticker,
+        market,
+        assetType,
+        currency,
+        source: 'portfolio',
+        quantity: Number(h.quantity) || 0,
+        preferredAccountId,
+      })
+    }
+
+    for (const s of portfolioStocks.pastStocks) {
+      const key = `${s.ticker}_${s.market}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      active.push({
+        ticker: s.ticker,
+        assetName: s.assetName,
+        market: s.market,
+        assetType: s.assetType,
+        currency: s.currency,
+        source: 'past',
+        quantity: 0,
+        preferredAccountId: s.preferredAccountId,
+      })
+    }
+    return active
+  }, [holdingsData?.holdings, portfolioStocks, accounts])
+
   const [creatingAccount, setCreatingAccount] = useState(false)
   const [newAccountName, setNewAccountName] = useState('')
   const [newAccountType, setNewAccountType] = useState<AccountTypeValue>('brokerage')
@@ -472,24 +556,25 @@ export function QuickAddModal({
     matchingCurrencyAccounts,
   ])
 
-  function handleSelectDividendStock(stock: PortfolioDividendStock) {
+  function handleSelectPickerAsset(option: AssetPickerOption) {
+    const targetCurrency = option.currency?.toUpperCase() || (option.market === 'TH' ? 'THB' : 'USD')
     const fallbackAccountId =
-      stock.preferredAccountId ||
-      accounts.find((a) => a.currency?.toUpperCase() === stock.currency.toUpperCase())?.id ||
+      option.preferredAccountId ||
+      accounts.find((a) => a.currency?.toUpperCase() === targetCurrency)?.id ||
       ''
     setFormData((prev) => ({
       ...prev,
-      ticker: stock.ticker,
-      assetName: stock.assetName,
-      market: stock.market,
-      assetType: stock.assetType,
+      ticker: option.ticker,
+      assetName: option.assetName,
+      market: option.market,
+      assetType: option.assetType,
       accountId: fallbackAccountId || prev.accountId,
       taxWithheld:
-        selectedTaxPresetRate !== null && dividendMode === 'gross' && dividendAmount
+        isDividend && selectedTaxPresetRate !== null && dividendMode === 'gross' && dividendAmount
           ? String(computeTaxFromGross(Number(dividendAmount) || 0, selectedTaxPresetRate))
           : prev.taxWithheld,
     }))
-    if (selectedTaxPresetRate !== null && stock.market !== formData.market) {
+    if (isDividend && selectedTaxPresetRate !== null && option.market !== formData.market) {
       setSelectedTaxPresetRate(null)
     }
     setManualOtherStock(false)
@@ -680,7 +765,14 @@ export function QuickAddModal({
   // ESC key dismiss and body scroll lock
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
+        if (previewImageIndex !== null) {
+          setPreviewImageIndex(null)
+          return
+        }
+        onClose()
+      }
     }
     window.addEventListener('keydown', handleKeyDown)
     const originalOverflow = document.body.style.overflow
@@ -689,7 +781,7 @@ export function QuickAddModal({
       window.removeEventListener('keydown', handleKeyDown)
       document.body.style.overflow = originalOverflow
     }
-  }, [onClose])
+  }, [onClose, previewImageIndex])
 
   // Clipboard Paste listener for screenshots (Ctrl+V)
   useEffect(() => {
@@ -2619,17 +2711,8 @@ export function QuickAddModal({
                           </div>
                         </div>
 
-                        {/* Section 1: Pick stock from portfolio */}
+                        {/* Section 1: Pick stock from portfolio, system, or live search */}
                         {(() => {
-                          const hasActiveStocks = portfolioStocks.activeStocks.length > 0
-                          const searchClean = dividendPickerSearch.trim().toLowerCase()
-                          const visibleActiveStocks = searchClean
-                            ? portfolioStocks.activeStocks.filter(
-                                (s) =>
-                                  s.ticker.toLowerCase().includes(searchClean) ||
-                                  s.assetName.toLowerCase().includes(searchClean)
-                              )
-                            : portfolioStocks.activeStocks
                           const currSym = formData.market === 'TH' ? '฿' : '$'
                           const taxPresets = getDividendTaxPresets(formData.market)
                           const divPreview = computeDividendPreview({
@@ -2647,174 +2730,92 @@ export function QuickAddModal({
                             Boolean(formData.note.trim()) ||
                             dividendMode === 'perShare'
 
+                          const switchDividendMarket = (nextMkt: 'US' | 'TH') => {
+                            const nextCurr = nextMkt === 'TH' ? 'THB' : 'USD'
+                            const currAcc = accounts.find((a) => a.id === accountId)
+                            const autoAcc =
+                              currAcc && currAcc.currency?.toUpperCase() === nextCurr
+                                ? currAcc.id
+                                : accounts.find((a) => a.currency?.toUpperCase() === nextCurr)?.id ||
+                                  accountId
+                            setFormData((prev) => ({
+                              ...prev,
+                              market: nextMkt,
+                              assetType: nextMkt === 'US' && prev.assetType === 'crypto' ? 'stock' : prev.assetType,
+                              accountId: autoAcc,
+                            }))
+                            setSelectedTaxPresetRate(null)
+                          }
+
                           return (
                             <>
                               <div className="space-y-2.5 p-3.5 rounded-xl bg-[#181C25] border border-white/[0.08]">
-                                <div className="flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                   <label className="text-[11px] font-semibold text-zinc-200 uppercase tracking-wider">
-                                    เลือกหุ้นที่รับปันผล *
+                                    เลือกหรือค้นหาหุ้นที่รับปันผล *
                                   </label>
-                                  {hasActiveStocks && (
+                                  <div className="flex items-center gap-1 text-[10px]">
                                     <button
                                       type="button"
-                                      onClick={() => setManualOtherStock((prev) => !prev)}
-                                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                                      onClick={() => switchDividendMarket('US')}
+                                      className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
+                                        formData.market === 'US'
+                                          ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200'
+                                          : 'bg-[#12151C] border-white/[0.08] text-zinc-400 hover:text-white'
+                                      }`}
                                     >
-                                      {manualOtherStock
-                                        ? 'เลือกจากหุ้นในพอร์ต'
-                                        : '+ หุ้นอื่น / ขายไปแล้ว'}
+                                      🇺🇸 US
                                     </button>
-                                  )}
+                                    <button
+                                      type="button"
+                                      onClick={() => switchDividendMarket('TH')}
+                                      className={`px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
+                                        formData.market === 'TH'
+                                          ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200'
+                                          : 'bg-[#12151C] border-white/[0.08] text-zinc-400 hover:text-white'
+                                      }`}
+                                    >
+                                      🇹🇭 TH
+                                    </button>
+                                  </div>
                                 </div>
 
-                                {!manualOtherStock && hasActiveStocks ? (
-                                  <div className="space-y-2.5">
-                                    {portfolioStocks.activeStocks.length > 8 && (
-                                      <div className="relative">
-                                        <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                                        <input
-                                          type="text"
-                                          value={dividendPickerSearch}
-                                          onChange={(e) => setDividendPickerSearch(e.target.value)}
-                                          placeholder="ค้นหาชื่อย่อหุ้นในพอร์ต..."
-                                          className="w-full bg-[#12151C] border border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
-                                        />
-                                      </div>
-                                    )}
+                                <AssetCombobox
+                                  dividendOnly
+                                  showQuickChips
+                                  required
+                                  portfolioItems={dividendPortfolioPickerItems}
+                                  value={formData.ticker}
+                                  market={formData.market}
+                                  placeholder="ค้นหาหรือเลือกหุ้นในระบบ เช่น AAPL, SCHD, SCB, PTT..."
+                                  inputClassName="w-full bg-[#12151C] border border-white/10 rounded-xl pl-9 pr-16 py-2.5 text-sm text-white font-mono uppercase font-semibold placeholder:normal-case placeholder:font-sans placeholder:font-normal placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-colors"
+                                  onChangeText={(nextTicker) =>
+                                    setFormData((prev) => ({ ...prev, ticker: nextTicker }))
+                                  }
+                                  onSelectAsset={handleSelectPickerAsset}
+                                />
 
-                                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-0.5">
-                                      {visibleActiveStocks.map((stock) => {
-                                        const isSelected =
-                                          formData.ticker.trim().toUpperCase() === stock.ticker &&
-                                          formData.market === stock.market
-                                        return (
-                                          <button
-                                            key={stock.assetId}
-                                            type="button"
-                                            onClick={() => handleSelectDividendStock(stock)}
-                                            className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${
-                                              isSelected
-                                                ? 'bg-indigo-600/20 border-indigo-400/60 text-white'
-                                                : 'bg-[#12151C] border-white/[0.07] text-zinc-300 hover:border-white/20 hover:text-white'
-                                            }`}
-                                          >
-                                            <div className="flex items-center justify-between gap-1.5">
-                                              <span className="font-mono font-bold text-xs truncate">
-                                                {stock.market === 'TH' ? '🇹🇭' : '🇺🇸'} {stock.ticker}
-                                              </span>
-                                              <span className="text-[10px] font-mono text-zinc-400 shrink-0">
-                                                {stock.currency}
-                                              </span>
-                                            </div>
-                                            <span className="text-[10px] text-zinc-400 font-mono tabular-nums truncate">
-                                              {stock.quantity.toLocaleString('en-US', {
-                                                maximumFractionDigits: 4,
-                                              })}{' '}
-                                              หุ้น
-                                            </span>
-                                          </button>
-                                        )
-                                      })}
-                                      {visibleActiveStocks.length === 0 && (
-                                        <p className="col-span-full text-center text-xs text-zinc-400 py-3">
-                                          ไม่พบหุ้นที่ตรงกับคำค้นหา
-                                        </p>
-                                      )}
-                                    </div>
-
-                                    {matchedHolding && (
-                                      <p className="text-[11px] text-zinc-400">
-                                        เลือกแล้ว:{' '}
-                                        <strong className="text-white font-mono">
-                                          {matchedHolding.ticker}
-                                        </strong>{' '}
-                                        · {matchedHolding.assetName} · ถืออยู่{' '}
+                                {matchedHolding && (
+                                  <p className="text-[11px] text-zinc-400">
+                                    เลือกแล้ว:{' '}
+                                    <strong className="text-white font-mono">
+                                      {matchedHolding.ticker}
+                                    </strong>{' '}
+                                    · {matchedHolding.assetName}
+                                    {matchedHolding.quantity > 0 ? (
+                                      <>
+                                        {' '}· ถืออยู่{' '}
                                         <span className="font-mono tabular-nums text-zinc-200">
                                           {matchedHolding.quantity.toLocaleString('en-US', {
                                             maximumFractionDigits: 4,
                                           })}
                                         </span>{' '}
                                         หุ้น
-                                      </p>
+                                      </>
+                                    ) : (
+                                      ' · เคยถือ'
                                     )}
-                                  </div>
-                                ) : (
-                                  <div className="space-y-3">
-                                    {portfolioStocks.pastStocks.length > 0 && (
-                                      <div className="space-y-1.5">
-                                        <p className="text-[10px] text-zinc-400 font-medium">
-                                          หุ้นที่เคยถือ (ขายไปแล้ว)
-                                        </p>
-                                        <div className="flex flex-wrap gap-1.5">
-                                          {portfolioStocks.pastStocks.map((stock) => {
-                                            const isSelected =
-                                              formData.ticker.trim().toUpperCase() === stock.ticker &&
-                                              formData.market === stock.market
-                                            return (
-                                              <button
-                                                key={stock.assetId}
-                                                type="button"
-                                                onClick={() => handleSelectDividendStock(stock)}
-                                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors cursor-pointer ${
-                                                  isSelected
-                                                    ? 'bg-indigo-600/20 border-indigo-400/60 text-white'
-                                                    : 'bg-[#12151C] border-white/[0.08] text-zinc-300 hover:border-white/20 hover:text-white'
-                                                }`}
-                                              >
-                                                {stock.market === 'TH' ? '🇹🇭' : '🇺🇸'} {stock.ticker}
-                                              </button>
-                                            )
-                                          })}
-                                        </div>
-                                      </div>
-                                    )}
-                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                      <div>
-                                        <label className={labelClass}>ตลาด</label>
-                                        <select
-                                          className="w-full bg-[#12151C] border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
-                                          value={formData.market}
-                                          onChange={(e) => {
-                                            const nextMkt = e.target.value as Market
-                                            const nextCurr = nextMkt === 'TH' ? 'THB' : 'USD'
-                                            const currAcc = accounts.find((a) => a.id === accountId)
-                                            const autoAcc =
-                                              currAcc && currAcc.currency?.toUpperCase() === nextCurr
-                                                ? currAcc.id
-                                                : accounts.find(
-                                                    (a) => a.currency?.toUpperCase() === nextCurr
-                                                  )?.id || accountId
-                                            setFormData({
-                                              ...formData,
-                                              market: nextMkt,
-                                              assetType: nextMkt === 'CRYPTO' ? 'crypto' : 'stock',
-                                              accountId: autoAcc,
-                                            })
-                                            setSelectedTaxPresetRate(null)
-                                          }}
-                                        >
-                                          <option value="US">หุ้นสหรัฐ (USD)</option>
-                                          <option value="TH">หุ้นไทย / กองทุน (THB)</option>
-                                        </select>
-                                      </div>
-                                      <div className="sm:col-span-2">
-                                        <label className={labelClass}>ชื่อย่อสินทรัพย์ *</label>
-                                        <input
-                                          type="text"
-                                          className="w-full bg-[#12151C] border border-white/10 rounded-xl px-3 py-2 text-sm text-white font-mono uppercase font-semibold focus:outline-none focus:border-indigo-500"
-                                          placeholder="เช่น AAPL, SCHD, SCB, PTT"
-                                          value={formData.ticker}
-                                          onChange={(e) =>
-                                            setFormData({
-                                              ...formData,
-                                              ticker: e.target.value.toUpperCase(),
-                                            })
-                                          }
-                                          required
-                                        />
-                                      </div>
-                                    </div>
-                                  </div>
+                                  </p>
                                 )}
 
                                 {/* Inline account selector */}
@@ -3437,14 +3438,30 @@ export function QuickAddModal({
                       <label className={labelClass}>
                         {isGoldMode ? 'รหัสอ้างอิงทองคำ *' : 'ชื่อย่อสินทรัพย์ *'}
                       </label>
-                      <input
-                        type="text"
-                        className={`${inputClass} font-mono uppercase font-semibold`}
-                        placeholder={isGoldMode ? 'XAU หรือ GOLD965' : 'GOOGL, MU, AAPL, BTC'}
-                        value={formData.ticker}
-                        onChange={(e) => setFormData({ ...formData, ticker: e.target.value.toUpperCase() })}
-                        required
-                      />
+                      {isGoldMode ? (
+                        <input
+                          type="text"
+                          className={`${inputClass} font-mono uppercase font-semibold`}
+                          placeholder="XAU หรือ GOLD965"
+                          value={formData.ticker}
+                          onChange={(e) =>
+                            setFormData({ ...formData, ticker: e.target.value.toUpperCase() })
+                          }
+                          required
+                        />
+                      ) : (
+                        <AssetCombobox
+                          required
+                          portfolioItems={allPortfolioPickerItems}
+                          value={formData.ticker}
+                          market={formData.market}
+                          placeholder="เลือกหรือพิมพ์ค้นหา เช่น GOOGL, MU, AAPL, SCB, BTC..."
+                          onChangeText={(nextTicker) =>
+                            setFormData((prev) => ({ ...prev, ticker: nextTicker }))
+                          }
+                          onSelectAsset={handleSelectPickerAsset}
+                        />
+                      )}
                     </div>
                   </div>
 

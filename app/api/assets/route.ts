@@ -7,6 +7,10 @@ import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
+import {
+  normalizeYahooQuoteToOption,
+  type AssetPickerOption,
+} from '@/lib/assets/asset-picker-helpers'
 
 const CreateAssetSchema = z.object({
   ticker: z.string().trim().min(1).max(30),
@@ -23,24 +27,67 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  const q = req.nextUrl.searchParams.get('q') ?? ''
-  const market = req.nextUrl.searchParams.get('market')
+  const q = req.nextUrl.searchParams.get('q')?.trim() ?? ''
+  const marketParam = req.nextUrl.searchParams.get('market')?.toUpperCase() || ''
+  const validMarket =
+    marketParam === 'US' || marketParam === 'TH' || marketParam === 'CRYPTO'
+      ? marketParam
+      : null
+  const format = req.nextUrl.searchParams.get('format')
+  const live = req.nextUrl.searchParams.get('live') === '1'
+  const hasLimit = req.nextUrl.searchParams.has('limit')
+  const limitParam = parseInt(req.nextUrl.searchParams.get('limit') ?? '', 10)
+  const limit = Number.isFinite(limitParam)
+    ? Math.min(200, Math.max(1, limitParam))
+    : q
+    ? 20
+    : 60
 
-  if (q.length < 1) {
+  if (format !== 'grouped' && q.length < 1 && !hasLimit) {
     return NextResponse.json([])
   }
 
   const assets = await prisma.asset.findMany({
     where: {
-      OR: [
-        { ticker: { contains: q.toUpperCase(), mode: 'insensitive' } },
-        { assetName: { contains: q, mode: 'insensitive' } },
-      ],
-      ...(market && { market: market as any }),
+      ...(q
+        ? {
+            OR: [
+              { ticker: { contains: q.toUpperCase(), mode: 'insensitive' } },
+              { assetName: { contains: q, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+      ...(validMarket ? { market: validMarket } : {}),
     },
-    take: 20,
+    take: limit,
     orderBy: { ticker: 'asc' },
   })
+
+  if (format === 'grouped') {
+    let liveSuggestions: AssetPickerOption[] = []
+    if (live && q.length >= 2) {
+      try {
+        const res = await fetch(
+          `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0`,
+          {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(3500),
+          }
+        )
+        if (res.ok) {
+          const json = await res.json()
+          const quotes = Array.isArray(json?.quotes) ? json.quotes : []
+          liveSuggestions = quotes
+            .map((quote: unknown) => normalizeYahooQuoteToOption(quote))
+            .filter((opt: AssetPickerOption | null): opt is AssetPickerOption => opt !== null)
+        }
+      } catch {
+        liveSuggestions = []
+      }
+    }
+
+    return NextResponse.json({ assets, liveSuggestions })
+  }
 
   return NextResponse.json(assets)
 }
